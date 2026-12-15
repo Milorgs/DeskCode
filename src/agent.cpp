@@ -865,7 +865,23 @@ struct OperationEcho {
     ~OperationEcho(){if(changed)tcsetattr(STDIN_FILENO,TCSANOW,&saved);}
 };
 #endif
+void print_turn_footer(const App &app,double started,int rc,bool cancelled){
+    const char *outcome=rc==0?tr("完成"):cancelled||!strcmp(app.state,"已取消")?tr("已停止"):tr("未完成");
+    std::string line="  "+std::string(tr("用时"))+" "+elapsed_label(monotime()-started);
+    if(app.task_tokens){
+        char tokens[64];
+        snprintf(tokens,sizeof tokens,tr(" · %s 词元"),token_label(app.task_tokens).c_str());
+        line+=tokens;
+    }
+    if(app.turn_usage.priced)line+=" · "+usage_cost_label(app.config,app.turn_usage.cost);
+    line+=" · ";line+=app.plan_submitted?tr("计划待批准"):outcome;
+    const bool emphasize_summary=rc==0&&env_value("DESK_CONTRAST_NUMBERS");
+    const Tone tone=rc!=0?Tone::Warning:emphasize_summary?Tone::Accent:Tone::Dim;
+    printf("\n%s\n",ui_paint(tone,line,emphasize_summary).c_str());
+    fflush(stdout);
+}
 int run_task(App *a,const char *task){
+    if(!a->subagent&&parallel_request(task))return run_parallel(*a,task);
 #ifndef _WIN32
     OperationEcho input_echo(*a);
 #endif
@@ -1108,22 +1124,7 @@ int run_task(App *a,const char *task){
     else if(rc&&strcmp(a->state,"已取消"))a->state="失败";
     if(rc&&!cancelled&&a->approval_unavailable)
         seterr(a,tr("需要批准，但当前没有可交互的终端；请使用 --approval edit 或 --approval full 重新运行。"));
-    if(!a->quiet_human){
-        // One closing line per turn: how long it worked, tokens used, outcome.
-        const char *outcome=rc==0?tr("完成"):cancelled||!strcmp(a->state,"已取消")?tr("已停止"):tr("未完成");
-        std::string line="  "+std::string(tr("用时"))+" "+elapsed_label(monotime()-task_started);
-        if(a->task_tokens){
-            char tokens[64];
-            snprintf(tokens,sizeof tokens,tr(" · %s 词元"),token_label(a->task_tokens).c_str());
-            line+=tokens;
-        }
-        if(a->turn_usage.priced)line+=" · "+usage_cost_label(a->config,a->turn_usage.cost);
-        line+=" · ";line+=a->plan_submitted?tr("计划待批准"):outcome;
-        const bool emphasize_summary=rc==0&&env_value("DESK_CONTRAST_NUMBERS");
-        const Tone tone=rc!=0?Tone::Warning:emphasize_summary?Tone::Accent:Tone::Dim;
-        printf("\n%s\n",ui_paint(tone,line,emphasize_summary).c_str());
-        fflush(stdout);
-    }
+    if(!a->quiet_human)print_turn_footer(*a,task_started,rc,cancelled);
     history_checkpoint(*a,history_start+1);
     if(a->record)save_record(a);
     return rc;

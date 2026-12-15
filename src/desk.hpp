@@ -292,6 +292,17 @@ bool undo_last_turn(App &app,std::string &summary);
 J *undo_journal(const char *root);
 // git with an explicit argv in cwd; combined output, at most 256 KB.
 int git_command(const std::string &cwd,const std::vector<std::string> &args,std::string &output);
+// "/parallel fix the login | add tests @deepseek": the parts are done at the
+// same time, each by its own subagent in its own git worktree (a part may
+// name the model configuration that does it), and what they changed comes
+// back to the workspace as uncommitted edits that /undo and /rewind know.
+struct ParallelTask {std::string prompt,profile;};
+constexpr size_t PARALLEL_LIMIT=6;
+bool parallel_request(std::string_view text);
+std::vector<ParallelTask> parse_parallel(const App &app,std::string text);
+int run_parallel(App &app,const char *request);
+// The closing line of a turn: how long it worked, tokens used, outcome.
+void print_turn_footer(const App &app,double started,int rc,bool cancelled);
 void prune_workspace_cache(const App &app);
 bool glob_match(std::string_view pattern,std::string_view text,bool case_insensitive=false);
 struct GitIgnore {

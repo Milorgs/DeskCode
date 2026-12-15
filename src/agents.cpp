@@ -3,11 +3,13 @@
 #include "desk.hpp"
 #include "session_events.hpp"
 #include "tasks.hpp"
+#include "ui.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -360,7 +362,7 @@ WorktreeOutcome finalize_worktree(WorktreeHandle &wt,const std::string &task_sum
                 out.branch=wt.branch;
                 out.commit=head_now;
                 std::string names;
-                if(run_git(wt.wt_dir,{"diff","--name-only",wt.base_sha+".."+head_now},names)==0){
+                if(run_git(wt.wt_dir,{"-c","core.quotePath=false","diff","--name-only",wt.base_sha+".."+head_now},names)==0){
                     for(size_t s=0;s<names.size();){
                         auto e=names.find('\n',s);
                         std::string f=trim_str(std::string_view(names).substr(s,e==std::string::npos?std::string::npos:e-s));
@@ -827,4 +829,332 @@ void subagents_destroy(App *app){
 }
 int git_command(const std::string &cwd,const std::vector<std::string> &args,std::string &output){
     return run_git(cwd,args,output);
+}
+
+// ---- /parallel ----
+
+namespace {
+struct Lane {
+    std::string prompt,title,model;
+    std::shared_ptr<SubagentRunSpec> spec;
+    std::string now,reply,error;
+    int steps=0;
+    double finished=0;
+    bool done=false,ok=false;
+    std::uint64_t tokens=0;
+    TokenUsage usage{};
+    std::string base,branch,commit;
+    std::vector<std::string> files;
+    size_t added=0,removed=0;
+    bool merged=false;
+};
+
+// Brings a lane's commit into the workspace as uncommitted changes. False
+// (it touches lines another lane or the user changed) leaves its branch.
+bool merge_lane(App &app,const std::string &top,Lane &lane){
+    char id[33];
+    id_string(id);
+    const std::string state=std::string(app.root)+"/.desk-agent",backups=state+"/backups",patch=state+"/parallel-"+id+".patch";
+    if(mkdirs(backups.c_str(),0700))return false;
+    std::string out;
+    const std::string range=lane.base+".."+lane.commit;
+    if(run_git(top,{"diff","--numstat",range},out)==0){
+        for(size_t pos=0;pos<out.size();){
+            const size_t end=std::min(out.find('\n',pos),out.size());
+            long added=0,removed=0;
+            if(sscanf(out.substr(pos,end-pos).c_str(),"%ld %ld",&added,&removed)==2){lane.added+=static_cast<size_t>(added);lane.removed+=static_cast<size_t>(removed);}
+            pos=end+1;
+        }
+    }
+    // What the files are now, so /undo and /rewind take the merge back too.
+    struct Before {std::string path,backup;bool existed=false;unsigned int mode=0644;};
+    std::vector<Before> before;
+    std::error_code ec;
+    for(const auto &file:lane.files){
+        const fs::path full=fs_path(top)/fs_path(file);
+        const std::string rel=path_text(full.lexically_relative(fs_path(app.root)));
+        if(rel.empty()||rel.starts_with(".."))continue;
+        Before entry{rel,{},fs::is_regular_file(fs::symlink_status(full,ec)),0644};
+        if(entry.existed){
+            entry.mode=static_cast<unsigned int>(fs::status(full,ec).permissions())&0777;
+            size_t size=0;
+            std::unique_ptr<char,decltype(&free)> bytes(read_bytes(path_text(full).c_str(),EDIT_FILE_LIMIT,&size),free);
+            id_string(id);
+            entry.backup=backups+"/"+id+".bak";
+            // Too large to keep: merged all the same, but /undo skips it.
+            if(!bytes||atomic_file(entry.backup.c_str(),bytes.get(),size,0600))continue;
+        }
+        before.push_back(std::move(entry));
+    }
+    const bool applied=run_git(top,{"diff","--binary","--no-ext-diff","--no-textconv","--output="+patch,range},out)==0
+                       &&run_git(top,{"apply","--whitespace=nowarn",patch},out)==0;
+    fs::remove(fs_path(patch),ec);
+    for(const auto &entry:before){
+        if(applied)record_file_change(&app,entry.path.c_str(),entry.backup.c_str(),entry.existed,entry.mode);
+        else if(!entry.backup.empty())fs::remove(fs_path(entry.backup),ec);
+    }
+    if(applied)run_git(top,{"branch","-D",lane.branch},out);
+    return applied;
+}
+
+std::string format_text(const char *format,...){
+    va_list args,again;
+    va_start(args,format);
+    va_copy(again,args);
+    const int size=vsnprintf(nullptr,0,format,args);
+    va_end(args);
+    std::string out(size>0?static_cast<size_t>(size):0,'\0');
+    if(size>0)vsnprintf(out.data(),out.size()+1,format,again);
+    va_end(again);
+    return out;
+}
+} // namespace
+
+bool parallel_request(std::string_view text){
+    return text=="/parallel"||text.starts_with("/parallel ")||text.starts_with("/parallel\n");
+}
+
+std::vector<ParallelTask> parse_parallel(const App &app,std::string text){
+    text.erase(0,strlen("/parallel"));
+    // Chinese input methods type the full-width bar.
+    constexpr std::string_view wide_bar="｜";
+    for(size_t at=text.find(wide_bar);at!=std::string::npos;at=text.find(wide_bar,at))text.replace(at,wide_bar.size(),"|");
+    std::vector<ParallelTask> tasks;
+    J *profiles=get(app.store,"profiles");
+    for(size_t start=0;start<=text.size();){
+        const size_t end=std::min(text.find_first_of("|\n",start),text.size());
+        std::string part=trim_str(std::string_view(text).substr(start,end-start));
+        start=end+1;
+        ParallelTask task;
+        if(const size_t at=part.rfind('@');at!=std::string::npos&&(at==0||part[at-1]==' ')&&get(profiles,part.substr(at+1).c_str())){
+            task.profile=part.substr(at+1);
+            part=trim_str(part.substr(0,at));
+        }
+        if(part.empty())continue;
+        task.prompt=std::move(part);
+        tasks.push_back(std::move(task));
+    }
+    return tasks;
+}
+
+int run_parallel(App &app,const char *request){
+    app.error[0]=0;
+    const auto refuse=[&](const std::string &why){
+        seterr(&app,why.c_str());
+        app.state="失败";
+        return -1;
+    };
+    const std::vector<ParallelTask> tasks=parse_parallel(app,request);
+    if(tasks.size()<2||tasks.size()>PARALLEL_LIMIT)
+        return refuse(tr("用法：/parallel 任务一 | 任务二 | 任务三（2 到 6 个；任务末尾可写 @模型配置名，交给不同的模型）"));
+    if(app.plan_mode)return refuse(tr("计划模式下不会修改文件；请先退出计划模式再并行执行。"));
+    std::string head,top;
+    if(run_git(app.root,{"rev-parse","--verify","HEAD"},head)!=0||run_git(app.root,{"rev-parse","--show-toplevel"},top)!=0)
+        return refuse(tr("并行执行需要 Git 仓库，并且至少有一次提交：每个任务在自己的 worktree 里改文件，互不影响。"));
+    top=trim_str(top);
+
+    std::vector<Lane> lanes(tasks.size());
+    std::string preview;
+    for(size_t i=0;i<tasks.size();i++){
+        Lane &lane=lanes[i];
+        lane.prompt=tasks[i].prompt;
+        lane.title=ui_clip(tasks[i].prompt,60);
+        JsonPtr config(copy(app.config));
+        if(!tasks[i].profile.empty()){
+            App probe{};
+            J *profile=get(get(app.store,"profiles"),tasks[i].profile.c_str());
+            if(config_valid(&probe,profile))return refuse(tasks[i].profile+": "+probe.error);
+            config.reset(copy(profile));
+        }
+        lane.model=sget(config.get(),"model");
+        auto spec=std::make_shared<SubagentRunSpec>();
+        spec->id="lane-"+std::to_string(i+1);
+        spec->agent.name="coder";
+        spec->agent.max_steps=24;
+        spec->prompt=lane.prompt;
+        spec->parent_root=app.root;
+        spec->config_dir=app.config_dir;
+        spec->store.reset(app.store?copy(app.store):obj());
+        spec->config=std::move(config);
+        spec->shell=app.shell;
+        spec->sandbox=app.sandbox;
+        spec->sandbox_no_net=app.sandbox_no_net;
+        spec->use_worktree=true;
+        lane.spec=std::move(spec);
+        preview+=std::to_string(i+1)+". "+lane.prompt+(lane.model.empty()?"":"  ("+lane.model+")")+"\n";
+    }
+
+    // A turn like any other: saved, and undone as one.
+    if(!app.messages)reset_session(&app);
+    char turn[33];
+    id_string(turn);
+    app.turn_id=app.next_turn_id.empty()?std::string(turn):app.next_turn_id;
+    app.next_turn_id.clear();
+    app.approval_feedback.clear();
+    prune_workspace_cache(app);
+    const size_t history_start=alen(app.messages);
+    J *asked=prepare_user_message(&app,request);
+    put(asked,"_turn",str(app.turn_id.c_str()));
+    add(app.messages,asked);
+    history_checkpoint(app,history_start);
+    app.state="执行中";
+    app.task_tokens=0;
+    app.turn_usage=TokenUsage{};
+    app.plan_submitted=false;
+    app.approval_unavailable=false;
+    const double started=monotime();
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    const auto say=[&](const std::string &line){
+        if(app.quiet_human)return;
+        fputs((line+"\n").c_str(),stdout);
+        fflush(stdout);
+    };
+    // Each lane keeps its colour, so their lines stay apart as they mix.
+    constexpr Tone tones[]={Tone::Accent,Tone::Success,Tone::Orange,Tone::Warning,Tone::Code,Tone::Plain};
+    const auto tag=[&](size_t i){return ui_paint(tones[i%std::size(tones)],std::to_string(i+1),true);};
+
+    const bool allowed=(app.shell?app.yes:app.yes||app.auto_edit)
+                       ||approve(&app,preview.c_str(),app.shell?Operation::Shell:Operation::FileEdit,tr("并行执行这些任务"));
+    std::string failure;
+    size_t ready=0;
+    if(allowed){
+        std::string dirty;
+        run_git(app.root,{"status","--porcelain","--untracked-files=no"},dirty);
+        say("\n  "+ui_paint(Tone::Plain,format_text(tr("并行 %zu 个任务，各自在独立的 git worktree 里进行"),lanes.size()),true));
+        for(size_t i=0;i<lanes.size();i++)say("  "+tag(i)+" "+lanes[i].title+"  "+ui_paint(Tone::Dim,lanes[i].model));
+        if(!trim_str(dirty).empty())say("  "+ui_paint(Tone::Dim,tr("未提交的改动不会带进这些任务，合并时会保留。")));
+        say("");
+        for(auto &lane:lanes){
+            if(!create_worktree(app.root,"lane",lane.spec->id,lane.spec->wt,failure))break;
+            lane.base=lane.spec->wt.base_sha;
+            ready++;
+        }
+        if(ready<lanes.size())for(size_t i=0;i<ready;i++)finalize_worktree(lanes[i].spec->wt,"",true);
+    }
+    if(allowed&&ready==lanes.size()){
+        std::atomic<bool> local_cancel{false};
+        std::atomic<bool> &cancel=app.cancel_requested?*app.cancel_requested:local_cancel;
+        std::vector<std::thread> threads;
+        for(size_t i=0;i<lanes.size();i++){
+            Lane &lane=lanes[i];
+            lane.spec->observer=[&,i](J *event){
+                if(!strcmp(sget(event,"status"),"running")){
+                    std::lock_guard lock(mutex);
+                    lanes[i].now=sget(event,"title");
+                    lanes[i].steps=iget(event,"step",0);
+                    say("  "+tag(i)+" "+ui_paint(Tone::Dim,ui_fit("▸ "+lanes[i].now,8)));
+                    changed.notify_all();
+                }
+                if(app.subagent_observer)app.subagent_observer(event);
+            };
+            report_subagent(*lane.spec,"started",[&](J *event){
+                put(event,"prompt",str(session_events::clip(lane.prompt,400).c_str()));
+                put(event,"background",json_object_new_boolean(1));
+                put(event,"readonly",json_object_new_boolean(0));
+                put(event,"branch",str(lane.spec->wt.branch.c_str()));
+            });
+            const auto work=[&,i]{
+                Lane &mine=lanes[i];
+                std::uint64_t tokens=0;
+                TokenUsage usage{};
+                JsonPtr result;
+                std::string problem;
+                try{result=run_subagent_loop(*mine.spec,cancel,tokens,usage);}
+                catch(const std::exception &e){problem=e.what();finalize_worktree(mine.spec->wt,"",true);}
+                std::lock_guard lock(mutex);
+                mine.tokens=tokens;
+                mine.usage=usage;
+                mine.ok=result&&!tool_failed(result.get());
+                mine.reply=sget(result.get(),"reply");
+                mine.error=problem.empty()?sget(result.get(),"error"):problem;
+                mine.branch=sget(result.get(),"branch");
+                mine.commit=sget(result.get(),"commit");
+                J *files=get(result.get(),"changed_files");
+                for(size_t k=0;k<alen(files);k++)mine.files.emplace_back(json_object_get_string(at(files,k)));
+                mine.finished=monotime();
+                mine.done=true;
+                const std::string took=elapsed_label(mine.finished-started);
+                say("  "+tag(i)+" "+(mine.ok?ui_paint(Tone::Success,format_text(tr("✓ 完成 · %s"),took.c_str()))
+                                              :ui_paint(Tone::Warning,ui_fit("! "+mine.error,8))));
+                changed.notify_all();
+            };
+            try{threads.emplace_back(work);}
+            catch(const std::system_error &){work();}
+        }
+        {
+            // The pinned status row names what every lane is doing right now.
+            std::unique_lock lock(mutex);
+            std::string shown;
+            for(;;){
+                size_t finished=0;
+                std::string detail;
+                for(size_t i=0;i<lanes.size();i++){
+                    finished+=lanes[i].done;
+                    if(!detail.empty())detail+=" · ";
+                    detail+=std::to_string(i+1)+" "+(lanes[i].done?lanes[i].ok?"✓":"!":lanes[i].now.empty()?tr("思考"):ui_clip(lanes[i].now,18));
+                }
+                if(detail!=shown){task_detail(app,detail);shown=detail;}
+                if(finished==lanes.size())break;
+                changed.wait_for(lock,std::chrono::milliseconds(200));
+            }
+        }
+        for(auto &thread:threads)thread.join();
+        task_detail(app,"");
+        for(const auto &lane:lanes){
+            app.task_tokens=add_tokens(app.task_tokens,lane.tokens);
+            app.turn_usage.add(lane.usage);
+            app.session_usage.add(lane.usage);
+        }
+        if(app.task_tokens)task_tokens(app);
+        if(app.turn_usage.total()||app.session_usage.total())task_usage(app);
+        // One after another, in the order they were asked for.
+        for(auto &lane:lanes)if(lane.ok&&!lane.branch.empty())lane.merged=merge_lane(app,top,lane);
+    }
+
+    const bool cancelled=app_cancelled(&app);
+    size_t succeeded=0;
+    for(const auto &lane:lanes)succeeded+=lane.ok;
+    int rc=-1;
+    if(!allowed){
+        app.state="已取消";
+        seterr(&app,tr("操作已取消。"));
+    }else if(!failure.empty())seterr(&app,failure.c_str());
+    else if(cancelled&&!succeeded)seterr(&app,tr("任务已停止。"));
+    else if(!succeeded)seterr(&app,lanes.front().error.empty()?tr("子任务请求失败。"):lanes.front().error.c_str());
+    else{
+        // The outcome closes the turn as DeskCode's reply, so the next request
+        // can build on it.
+        std::string summary=format_text(tr("%zu 个任务并行完成了 %zu 个。"),lanes.size(),succeeded)+"\n";
+        for(size_t i=0;i<lanes.size();i++){
+            const Lane &lane=lanes[i];
+            summary+="\n"+std::to_string(i+1)+". **"+lane.title+"**";
+            if(!lane.ok)summary+=" — "+std::string(tr("未完成"))+"："+lane.error;
+            else if(lane.branch.empty())summary+=" — "+std::string(tr("没有改动文件"));
+            else if(lane.merged)summary+=" — "+format_text(tr("改了 %zu 个文件（+%zu −%zu），已合并到工作区"),lane.files.size(),lane.added,lane.removed);
+            else summary+=" — "+format_text(tr("和别的改动冲突，留在分支 `%s`，可以用 git merge 合并"),lane.branch.c_str());
+            if(!lane.reply.empty())summary+="\n   "+session_events::clip(lane.reply,1200);
+            summary+="\n";
+        }
+        J *reply=obj();
+        put(reply,"role",str("assistant"));
+        put(reply,"content",str(summary.c_str()));
+        add(app.messages,reply);
+        if(app.on_assistant_text)app.on_assistant_text(summary.c_str(),false);
+        if(app.reply_out){
+            fputs(summary.c_str(),app.reply_out);
+            fflush(app.reply_out);
+        }else if(!app.json_output&&!app.quiet_human){
+            const char *marker=app.conversation_id.empty()?"":ui_assistant_marker(ui_color());
+            printf("\n%s%s\n",marker,ui_markdown(summary,*marker?2:0).c_str());
+        }
+        app.state="本轮结束";
+        rc=0;
+    }
+    if(rc&&strcmp(app.state,"已取消"))app.state=cancelled?"已取消":"失败";
+    if(!app.quiet_human)print_turn_footer(app,started,rc,cancelled);
+    history_checkpoint(app,history_start+1);
+    if(app.record)save_record(&app);
+    return rc;
 }

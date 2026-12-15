@@ -4938,6 +4938,116 @@ static void test_v1_17_features(){
         CHECK(a.subagents_data==nullptr);
     }
 }
+static void test_parallel_command(){
+    App a=fresh();json_object_put(a.config);a.config=config("lanes","openai");
+    put(a.config,"profile",str("lanes"));
+    // The parts of a request, with the model some of them name.
+    {
+        J *profiles=obj();
+        J *other=config("other-lane","openai");
+        put(profiles,"other",other);
+        json_object_put(a.store);a.store=obj();put(a.store,"profiles",profiles);
+    }
+    CHECK(parallel_request("/parallel a | b")&&parallel_request("/parallel")&&!parallel_request("/parallels a"));
+    {
+        const auto parts=parse_parallel(a,"/parallel fix it ｜ add tests @other | mail me@other\n| ");
+        CHECK(parts.size()==3&&parts[0].prompt=="fix it"&&parts[0].profile.empty());
+        CHECK(parts.size()==3&&parts[1].prompt=="add tests"&&parts[1].profile=="other"&&parts[2].prompt=="mail me@other");
+    }
+    a.yes=true;a.shell=true;a.quiet_human=true;
+    CHECK(run_task(&a,"/parallel only one")==-1&&*a.error);
+    CHECK(run_task(&a,"/parallel LANE_ONE | LANE_TWO")==-1&&*a.error);  // no repository yet
+    JsonPtr init(run_command(&a,"git init -q -b main && printf 'base\\n' > base.txt && git add base.txt && "
+                                "git -c user.name=t -c user.email=t@e commit -qm init && printf 'mine\\n' >> base.txt",10000));
+    CHECK(iget(init.get(),"exit_code",-1)==0);
+
+    const int listener=socket(AF_INET,SOCK_STREAM,0);
+    struct sockaddr_in address{};
+    address.sin_family=AF_INET;
+    address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    CHECK(!bind(listener,reinterpret_cast<struct sockaddr *>(&address),sizeof address));
+    socklen_t length=sizeof address;
+    CHECK(!getsockname(listener,reinterpret_cast<struct sockaddr *>(&address),&length)&&!listen(listener,16));
+    const std::string url="http://127.0.0.1:"+std::to_string(ntohs(address.sin_port))+"/v1";
+    put(a.config,"base_url",str(url.c_str()));
+    put(get(get(a.store,"profiles"),"other"),"base_url",str(url.c_str()));
+    put(get(get(a.store,"profiles"),"other"),"model",str("other-lane-model"));
+    std::atomic<bool> stop{false};
+    std::atomic<int> at_once{0},most{0};
+    std::mutex seen_mutex;
+    std::vector<std::string> seen;
+    std::thread server([&]{
+        std::vector<std::thread> answering;
+        while(!stop){
+            pollfd ready{listener,POLLIN,0};
+            if(poll(&ready,1,50)<=0)continue;
+            const int client=accept(listener,nullptr,nullptr);
+            if(client<0)continue;
+            answering.emplace_back([&,client]{
+                FILE *fp=fdopen(client,"r+");
+                char *line=nullptr;size_t cap=0;long size=0;
+                while(getline(&line,&cap,fp)>0&&strcmp(line,"\r\n"))
+                    if(!strncasecmp(line,"Content-Length:",15))size=strtol(line+15,nullptr,10);
+                free(line);
+                std::string body(static_cast<size_t>(std::max(0L,size)),'\0');
+                if(fread(body.data(),1,body.size(),fp)!=body.size()){fclose(fp);return;}
+                {std::lock_guard lock(seen_mutex);seen.push_back(body);}
+                const bool after=body.find("\"role\":\"tool\"")!=std::string::npos;
+                std::string file,text;
+                if(body.find("LANE_ONE")!=std::string::npos){file="文件一.txt";text="one";}
+                else if(body.find("LANE_TWO")!=std::string::npos){file="two.txt";text="two";}
+                else if(body.find("LANE_SAME")!=std::string::npos){file="two.txt";text="clash";}
+                std::string payload;
+                if(!after&&!file.empty()){
+                    const int now=++at_once;
+                    for(int high=most.load();high<now&&!most.compare_exchange_weak(high,now););
+                    for(int i=0;i<40&&most<2;i++)usleep(50000);
+                    --at_once;
+                    JsonPtr args(obj());
+                    put(args.get(),"path",str(file.c_str()));put(args.get(),"content",str((text+"\n").c_str()));put(args.get(),"expected_sha256",nullptr);
+                    payload=model_tool("w","write_file",args.release());
+                }else payload=model_reply(nullptr,("LANE_DID_"+text).c_str());
+                fprintf(fp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n%s",payload.size(),payload.c_str());
+                fclose(fp);
+            });
+        }
+        for(auto &one:answering)one.join();
+    });
+    auto content=[&](const char *name){
+        std::unique_ptr<char,decltype(&free)> bytes(read_bytes((std::string(a.root)+"/"+name).c_str(),256,nullptr),free);
+        return std::string(bytes?bytes.get():"");
+    };
+    std::vector<std::string> events;
+    std::mutex events_mutex;
+    a.subagent_observer=[&](J *event){std::lock_guard lock(events_mutex);events.push_back(std::string(sget(event,"agent_id"))+":"+sget(event,"status"));};
+    a.plan_mode=true;
+    CHECK(run_task(&a,"/parallel LANE_ONE | LANE_TWO")==-1);
+    a.plan_mode=false;
+    CHECK(run_task(&a,"/parallel LANE_ONE | LANE_TWO @other | LANE_SAME")==0);
+    CHECK(most>=2);
+    // Merged as uncommitted edits beside the user's own; the lane that wrote
+    // the same file keeps its branch.
+    CHECK(content("文件一.txt")=="one\n"&&content("two.txt")=="two\n"&&content("base.txt")=="base\nmine\n");
+    {
+        JsonPtr branches(run_command(&a,"git branch --list 'desk/lane-*' | wc -l && git worktree list | wc -l && git log --oneline | wc -l",5000));
+        CHECK(!strcmp(sget(branches.get(),"output"),"1\n1\n1\n"));
+        J *last=at(a.messages,alen(a.messages)-1);
+        const std::string summary=sget(last,"content");
+        CHECK(!strcmp(sget(last,"role"),"assistant")&&summary.find("LANE_DID_one")!=std::string::npos&&summary.find("desk/lane-")!=std::string::npos);
+        std::lock_guard lock(seen_mutex);
+        for(const auto &body:seen)if(body.find("LANE_TWO")!=std::string::npos)CHECK(body.find("other-lane-model")!=std::string::npos);
+        std::lock_guard events_lock(events_mutex);
+        for(const char *want:{"lane-1:started","lane-2:running","lane-3:completed"})CHECK(std::find(events.begin(),events.end(),want)!=events.end());
+    }
+    // One turn: taking it back removes what every lane brought in.
+    std::string summary;
+    CHECK(undo_last_turn(a,summary)&&content("文件一.txt").empty()&&content("two.txt").empty()&&content("base.txt")=="base\nmine\n");
+    a.subagent_observer=nullptr;
+    stop=true;
+    server.join();
+    close(listener);
+    app_cleanup(&a);
+}
 static void test_plan_rewind_session(){
     // End to end through the conversation worker: /plan, submit_plan, /go,
     // /price and /cost, then /rewind replaces the worker's context.
@@ -7071,6 +7181,7 @@ int main(int argc,char **argv){
     RUN_STEP(test_session_events());
     RUN_STEP(test_context_for_model());
     RUN_STEP(test_member_basics());
+    RUN_STEP(test_parallel_command());
     RUN_STEP(test_serve_v2());
     RUN_STEP(test_plan_rewind_session());
     RUN_STEP(test_chat_actions_layout());
