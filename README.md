@@ -24,19 +24,20 @@
 - **可校验、可撤回的原子代码编辑**：写入强制核对 `SHA256` 杜绝盲改覆盖；支持单处精确替换 `edit_file` 与单次最多 20 处原子替换 `multi_edit`（最大 `4 MB` 源码文件），自动兼容 `CRLF` 换行，支持 `/undo` 一键回滚上一轮修改与新建文件（部分失败自动保留进度可重试）。
 - **计划模式、任务清单与多步回退**：`Shift+Tab` 或 `/plan` 进入计划模式，模型只能使用只读工具调研并通过 `submit_plan` 提交方案，`/go` 批准后才开始改动；多步任务由模型用 `todo_write` 维护实时任务清单；`/rewind` 可回退到任意一条历史需求之前，同时撤回对话与该轮之后的文件改动，并把原需求放回输入框以便修改重发。
 - **后台命令与用量费用透明**：`run_shell` 支持 `background` 启动开发服务器或长时间测试，`shell_output` / `shell_kill` 随时查看与停止；命令跑太久时按 `Ctrl+B` 直接转入后台、任务继续。按「输入 / 缓存命中 / 输出」拆分统计词元，`/price` 设置模型单价后状态栏与 `/cost` 实时显示估算费用（OpenRouter 自动读取官方计费）。
-- **三平台内核级沙箱、可选禁网与细粒度审批**：Linux 默认启用 **Landlock** 内核写保护，macOS 默认启用 **Apple Seatbelt（`sandbox-exec`）** 写保护，Windows 默认启用 **Job Object UI/进程隔离 + Restricted Token** 特权剥离；叠加 `--no-net`（或 `/sandbox net`）可通过 Linux **Seccomp-BPF** / macOS **Seatbelt** 彻底拦截子进程网络连接。支持 `ask` / `edit` / `full` 三档批准模式与实时命令尾部进度。
+- **三平台内核级沙箱、可选禁网与细粒度审批**：Linux 默认启用 **Landlock** 内核写保护，macOS 默认启用 **Apple Seatbelt（`sandbox-exec`）** 写保护（两者同时禁止命令读取 DeskCode 自身配置目录中的密钥），Windows 默认启用 **Job Object UI/进程隔离 + Restricted Token** 特权剥离；叠加 `--no-net`（或 `/sandbox net`）可通过 Linux **Seccomp-BPF** / macOS **Seatbelt** 彻底拦截子进程网络连接。支持 `ask` / `edit` / `full` 三档批准模式与实时命令尾部进度。
 - **跨平台桌面无障碍自动化 + 多模态视觉**：原生对接 Linux `AT-SPI`、Windows `UI Automation` 与 macOS `System Events`（支持最多 500 个控件节点与 `filter` 过滤），配合 `desktop_screenshot` 桌面视觉截图、`/paste` 剪贴板贴图与 `@图片` 内联输入，打通终端与 GUI 应用边界。
 - **双协议原生推理与提示词缓存**：原生支持 OpenAI Chat Completions 与 Anthropic Messages API（含自适应推理强度 `reasoning_effort` / `thinking` 与 Anthropic 自动 `cache_control` 提示词缓存断点），内置 OpenAI、Anthropic、DeepSeek、Kimi、通义千问、智谱 GLM、硅基流动、OpenRouter 与本地 Ollama 预设。
 - **LSP 代码诊断与导航**：自动发现本机语言服务（`clangd`、`pyright-langserver` / `pylsp`、`typescript-language-server`、`gopls`、`rust-analyzer` 或自定义 `lsp.json`），每次 `edit_file` / `multi_edit` / `write_file` 后自动回传编译器错误与警告，并通过 `lsp` 工具支持跳转定义、查找引用、悬停类型与文档符号。
 - **可写并行子代理与 Git Worktree 隔离**：通过 `delegate_task` + `subagent_output` 可并发启动最多 4 个独立子代理（支持 `.deskcode/agents/*.md`、`.claude/agents/*.md` 与插件 `agents/*.md` 自定义角色），在各自临时 `git worktree` 分支（`desk/<agent>-<id>`）中并行改代码跑测试，完成后零冲突合并回主分支。
 - **IDE 原生扩展（VS Code + ACP）、Skills/插件生态、GitHub Action 与 Python SDK**：提供 [VS Code 原生扩展](editors/vscode/README.md)（`.vsix`）以及内置 `desk acp` 直连 **Zed** 与 **JetBrains IDEs**；支持 `SKILL.md` 技能与 `desk plugin` 插件管理器（兼容 Claude Code 插件包与 `PreToolUse` / `PostToolUse` 钩子）；随附官方 [GitHub Action](action/README.md)（`Milorgs/DeskCode/action@main`）与零依赖 [Python SDK](sdk/python/README.md)（`deskcode`）。
 - **`desk serve` 多端共享守护进程、全协议 MCP（含 OAuth）与系统通知**：`desk serve` 启动本地 HTTP + SSE 守护服务与内置响应式 **Web 控制台**，终端 `desk attach`、浏览器与 Python SDK `DeskServeClient` 可同时挂载并远程审批同一个实时会话；后台对话完成或待批准支持原生桌面通知（`--notify` / `/notify`）；完整支持本地 `stdio` 与远程 `Streamable HTTP` **MCP 服务**（含 `tools`、`resources`、`prompts` 与 `desk mcp auth` **OAuth 2.0 + S256 PKCE** 自动续期）。
+- **DeskCode Desktop 图形客户端（Linux）**：与命令行版各自独立可用的桌面应用，自带 `desk` 引擎，首次打开就能在界面里添加模型；两边共用模型配置、对话历史和 MCP 设置。包含按工作区排列的会话与历史对话、流式 Markdown 与工具卡片、内联审批、改动面板（统一 / 并排 diff，含 Git 工作区）、内置终端、会话详情、`/rewind` 回退和 Ctrl+K 命令面板；支持深浅主题、中英文界面、原生 Wayland 与 Fcitx5 输入法。详见 [`desktop/README.md`](desktop/README.md)。
 
 ---
 
 ## 快速安装
 
-当前最新版本：**1.18.6**（五平台预编译包与 VS Code `.vsix`：[GitHub Releases](https://github.com/Milorgs/DeskCode/releases)）
+当前最新版本：**2.0.0**（五平台预编译包与 VS Code `.vsix`：[GitHub Releases](https://github.com/Milorgs/DeskCode/releases)）
 
 ### Linux (`x86_64` & `arm64`)
 
@@ -76,6 +77,18 @@ cd packaging/aur && makepkg -si
 ```
 更多 WinGet 与自建软件源维护说明见 [`packaging/README.md`](packaging/README.md)。
 
+### DeskCode Desktop（Linux 图形客户端）
+
+从源码安装到 `~/.local`，并加入应用菜单。桌面端自带 `desk` 引擎，不需要另装命令行版；需要 Node.js 22.12 以上，以及下文「从源码构建与测试」里列出的 C++ 依赖：
+
+```sh
+git clone https://github.com/Milorgs/DeskCode.git && cd DeskCode
+(cd desktop && npm install)     # 桌面端依赖
+make install-desktop            # 构建引擎与内置终端用的 node-pty，装到 ~/.local/share/deskcode-desktop
+```
+
+安装后在应用菜单里打开「DeskCode Desktop」，或运行 `deskcode-desktop`；第一次打开时在界面里添加模型即可。卸载：`desktop/scripts/install-local.sh --uninstall`。命令行版和桌面端可以分别安装、升级和卸载，共用 `~/.config/desk-agent` 里的模型配置与对话历史。CI 另外构建 AppImage。
+
 ---
 
 ## 30 秒上手
@@ -96,6 +109,8 @@ desk doctor                 # 检查工作区权限、模型配置、沙箱与�
 > **本地密钥与安全隔离**：API Key 仅以私有权限（Linux/macOS `0600`，Windows 当前用户独占 ACL）保存在本机配置目录（`~/.config/desk-agent` 或 `%LOCALAPPDATA%\desk-agent`）。执行 Shell 命令与本地 MCP 子进程时，所有含 `KEY`、`TOKEN`、`SECRET`、`PASSWORD` 的敏感环境变量均会被自动剥离。
 
 ---
+
+添加或编辑模型时，确认页会显示上下文预算。DeskCode 优先使用手动设置，其次使用服务商模型列表报告的窗口或内置模型配置，未知模型按 200K 词元估算。选「设置上下文窗口」可输入 `200K`、`1M` 或准确的词元数，输入 `0` 恢复自动。DeskCode 为回复预留空间，实际可用窗口取决于 API。
 
 ## 内置工具矩阵（23 项 + MCP）
 
@@ -134,7 +149,7 @@ desk doctor                 # 检查工作区权限、模型配置、沙箱与�
 |---|---|
 | `@关键词` + `Tab` | 模糊搜索并补全工作区文件路径（遵循 `.gitignore`） |
 | `@文件` / `@文件:起-止` | 在消息中直接内联附带源码片段或本地图片（`PNG` / `JPEG` / `WebP` / `GIF`） |
-| `/` | 打开交互式对话操作面板（切换模型、推理强度、批准模式、MCP、清空上下文等） |
+| `/` + 回车 | 打开交互式对话操作面板（切换模型、推理强度、批准模式、MCP、清空上下文等）；只输入 `/` 时会提示按回车打开，继续输入则是斜杠指令 |
 | `/undo` | 一键撤回上一轮任务修改与新建的工作区文件 |
 | `/plan [需求]`（或 `Shift+Tab`） | 进入 / 退出计划模式：只调研并提交方案，不修改文件；带需求时直接以计划模式发送 |
 | `/go [补充说明]` | 批准当前计划，退出计划模式并开始实施 |
@@ -144,7 +159,7 @@ desk doctor                 # 检查工作区权限、模型配置、沙箱与�
 | `/compact` | 主动调用当前模型将长对话压缩为高密度工程续接摘要 |
 | `/paste [说明]` | 从系统剪贴板读取图片并附带到当前输入（或按 `Ctrl+V`） |
 | `/sandbox [net]` · `/notify` | 开启/关闭当前会话的文件系统内核沙箱或子进程禁网隔离（`net`） · 开启/关闭后台任务系统桌面通知 |
-| `/commands` · `/skills` · `/plugins` · `/agents` | 查看自定义指令 · 查看 `SKILL.md` 技能 · 查看已安装插件 · 查看内置与自定义子代理 |
+| `/commands` · `/skills` · `/plugins` · `/agents` | 查看自定义指令 · 查看 `SKILL.md` 技能（与内置指令同名的技能会标出）· 查看已安装插件 · 查看内置与自定义子代理 |
 | `/approval`（或 `/perm`） | 切换当前对话批准模式（请求批准 / 帮我批准 / 完全访问权限） |
 | `/model` · `/reasoning` | 切换模型配置 · 调整模型原生推理强度档位 |
 | `/mcp` · `/status` · `/clear` · `/new` · `/help` | 管理 MCP 服务 · 查看会话与词元状态 · 清空上下文 · 新建对话 · 查看快捷键帮助 |
@@ -223,8 +238,9 @@ desk plugin validate ./my-plugin           # 校验插件目录结构与清单
 ```
 
 ### 6. IDE 接入与 `desk serve` 多端共享守护模式
-- **VS Code 扩展（[`editors/vscode/`](editors/vscode/README.md)）**：从 [GitHub Releases](https://github.com/Milorgs/DeskCode/releases) 下载 `deskcode-vscode-1.18.6.vsix` 后执行 `code --install-extension deskcode-vscode-1.18.6.vsix`，即可在侧边栏使用流式对话、四档模式切换、双栏原生 Diff 审阅、权限审批以及右键「选中代码提问 / 修复当前文件报错」。
-- **多端共享会话守护进程（`desk serve` + `desk attach`）**：运行 `desk serve --port 7890 --notify` 打开内置 Web 控制台（`http://127.0.0.1:7890`），可在多个终端（`desk attach -p "..."`）、浏览器或移动端隧道上共享同一个实时会话并跨端点击批准。
+- **VS Code 扩展（[`editors/vscode/`](editors/vscode/README.md)）**：从 [GitHub Releases](https://github.com/Milorgs/DeskCode/releases) 下载 `deskcode-vscode-2.0.0.vsix` 后执行 `code --install-extension deskcode-vscode-2.0.0.vsix`，即可在侧边栏使用流式对话、四档模式切换、双栏原生 Diff 审阅、权限审批以及右键「选中代码提问 / 修复当前文件报错」。
+- **多端共享会话守护进程（`desk serve` + `desk attach`）**：运行 `desk serve --port 7890 --notify` 打开内置 Web 控制台（`http://127.0.0.1:7890`），可在多个终端（`desk attach -p "..."`）、浏览器或移动端隧道上共享同一个实时会话并跨端点击批准。会话会存入对话历史，重启守护进程后可以接着用；结构化事件、断线补发、回退、压缩和改动查看等接口见 [serve 协议 v2](docs/serve-protocol.md)。
+- **DeskCode Desktop（[`desktop/`](desktop/README.md)）**：Linux 图形客户端，用自带的引擎拉起只属于自己的 `desk serve`（随机令牌、仅本机），也可以在设置里连接已经运行的实例。
 - **Zed / JetBrains ACP 接入**：运行 `desk acp` 启动标准 ACP v1 服务端。例如在 Zed `settings.json` 中添加：
 
 ```json

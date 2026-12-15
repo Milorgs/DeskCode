@@ -58,6 +58,68 @@ jobs:
             dist/deskcode-vscode-*.vsix
             dist/SHA256SUMS-linux.txt
 
+  # DeskCode Desktop: types, unit tests and end-to-end tests (Electron in a
+  # headless weston, desk serve and tools/fake_model.py), then an AppImage
+  # that ships the Linux release's desk (built on 22.04 for older glibc).
+  desktop:
+    needs: test
+    runs-on: ubuntu-24.04
+    env:
+      DESK_NO_ARROW: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libcurl4-openssl-dev libjson-c-dev libssl-dev libatspi2.0-dev libreadline-dev weston
+          # Electron's sandbox needs unprivileged user namespaces, which
+          # Ubuntu 24.04 restricts by default.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build desk
+        run: make -j"$(nproc)" build/desk
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: |
+          npm ci --ignore-scripts
+          node node_modules/electron/install.js
+          npm run pty -- --allow-download
+      - name: Types, unit tests and end-to-end tests
+        working-directory: desktop
+        run: |
+          npm run typecheck
+          npm test
+          npm run e2e
+      - uses: actions/download-artifact@v4
+        with:
+          name: desk-agent-linux-x64
+          path: ${{ runner.temp }}/desk-linux
+      - name: Build the AppImage
+        working-directory: desktop
+        run: |
+          tar -xzf "$RUNNER_TEMP/desk-linux/desk-agent-linux-x64.tar.gz" -C "$RUNNER_TEMP/desk-linux"
+          mkdir -p engine
+          install -m 755 "$RUNNER_TEMP/desk-linux/desk-agent-linux-x64/desk" engine/desk
+          engine/desk --version
+          npx --yes electron-builder@26 --linux AppImage --x64 --publish never
+          (cd dist && sha256sum DeskCode-Desktop-*.AppImage > SHA256SUMS-desktop.txt)
+      - name: End-to-end tests of the AppImage and its own engine
+        working-directory: desktop
+        run: |
+          (cd dist && ./DeskCode-Desktop-*.AppImage --appimage-extract > /dev/null)
+          DESK_E2E_APP="$PWD/dist/squashfs-root/deskcode-desktop" npm run e2e
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deskcode-desktop-linux-x64
+          if-no-files-found: error
+          path: |
+            desktop/dist/DeskCode-Desktop-*.AppImage
+            desktop/dist/SHA256SUMS-desktop.txt
+
   linux-arm64:
     runs-on: ubuntu-24.04-arm
     env:
