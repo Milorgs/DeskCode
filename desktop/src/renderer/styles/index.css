@@ -358,6 +358,10 @@
 }
 .terminal-screen .xterm {
   height: 100%;
+  /* xterm measures characters one by one; Chromium's trimming of the space in
+     full-width punctuation would make it take them for one cell instead of two. */
+  text-spacing-trim: space-all;
+  text-autospace: no-autospace;
 }
 .terminal-screen .xterm-viewport {
   background: transparent !important;

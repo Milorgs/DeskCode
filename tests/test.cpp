@@ -4938,6 +4938,63 @@ static void test_v1_17_features(){
         CHECK(a.subagents_data==nullptr);
     }
 }
+static void test_terminal_tour(){
+    // The first chat with room for it points out the input box, approvals,
+    // the palette and /parallel; afterwards only /tour shows it again.
+    App a=fresh();json_object_put(a.config);a.config=config("tour","openai");
+    CHECK(!save_config(&a,a.config));
+    const std::string mark=std::string(a.config_dir)+"/tour.json";
+    auto open_chat=[&](int &master){
+        struct winsize size{};
+        size.ws_row=30;size.ws_col=100;
+        const pid_t child=forkpty(&master,nullptr,nullptr,&size);
+        CHECK(child>=0);
+        if(!child){
+            for(const char *name:{"DESK_NO_COMPOSER","DESK_NO_TOUR","DESK_NO_ARROW","NO_COLOR"})unsetenv(name);
+            setenv("TERM","xterm-256color",1);
+            execl("./build/desk","desk","--lang","en","--workspace",a.root,"chat",static_cast<char *>(nullptr));
+            _exit(127);
+        }
+        return child;
+    };
+    auto finish=[](pid_t child,int master){
+        kill(child,SIGTERM);
+        int status=0;
+        waitpid(child,&status,0);
+        close(master);
+    };
+    int master=-1;
+    std::string output;
+    pid_t child=open_chat(master);
+    for(const char *step:{"1/4","2/4","3/4"}){
+        CHECK(terminal_until(master,output,step));
+        output.clear();
+        CHECK(write(master,"\r",1)==1);
+    }
+    CHECK(terminal_until(master,output,"4/4")&&output.find("/parallel fix the login")!=std::string::npos);
+    CHECK(access(mark.c_str(),F_OK)!=0);
+    output.clear();
+    CHECK(write(master,"\r",1)==1);
+    CHECK(terminal_until(master,output,"Approval:"));
+    for(int i=0;i<100&&access(mark.c_str(),F_OK);i++)usleep(20000);
+    CHECK(access(mark.c_str(),F_OK)==0);
+    // Esc leaves it at any step.
+    usleep(200000);
+    output.clear();
+    type_terminal(master,output,"/tour\r");
+    CHECK(terminal_until(master,output,"1/4"));
+    output.clear();
+    CHECK(write(master,"\x1b",1)==1);
+    CHECK(terminal_until(master,output,"Approval:")&&output.find("2/4")==std::string::npos);
+    finish(child,master);
+    output.clear();
+    child=open_chat(master);
+    CHECK(terminal_until(master,output,"Approval:"));
+    usleep(300000);
+    CHECK(output.find("1/4")==std::string::npos);
+    finish(child,master);
+    app_cleanup(&a);
+}
 static void test_parallel_command(){
     App a=fresh();json_object_put(a.config);a.config=config("lanes","openai");
     put(a.config,"profile",str("lanes"));
@@ -7133,6 +7190,7 @@ int main(int argc,char **argv){
     // The pty harness cannot emulate a pinned composer region at the bottom of
     // the screen, so keep the inline status line for the assertions.
     setenv("DESK_NO_COMPOSER","1",1);
+    setenv("DESK_NO_TOUR","1",1);
     setenv("DESK_NO_LSP","1",1);
     setenv("DESK_NO_USER_SKILLS","1",1);
     char directory[]="/tmp/desk-c-test-XXXXXX";
@@ -7182,6 +7240,7 @@ int main(int argc,char **argv){
     RUN_STEP(test_context_for_model());
     RUN_STEP(test_member_basics());
     RUN_STEP(test_parallel_command());
+    RUN_STEP(test_terminal_tour());
     RUN_STEP(test_serve_v2());
     RUN_STEP(test_plan_rewind_session());
     RUN_STEP(test_chat_actions_layout());

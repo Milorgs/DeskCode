@@ -407,6 +407,71 @@ bool transcript_set_activity(const std::string &text){
     return true;
 }
 
+PageKey terminal_page_key(const std::function<void()> &idle){
+    if(input_closed||interrupted==SIGTERM||!isatty(STDIN_FILENO))return PageKey::End;
+    const int rows=terminal_rows(),columns=terminal_columns();
+#ifdef _WIN32
+    HANDLE console=GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode=0;
+    if(!GetConsoleMode(console,&mode))return PageKey::End;
+#else
+    termios original{};
+    if(tcgetattr(STDIN_FILENO,&original))return PageKey::End;
+    termios raw=original;
+    raw.c_lflag&=~static_cast<tcflag_t>(ICANON|ECHO);
+    raw.c_cc[VMIN]=1;
+    raw.c_cc[VTIME]=0;
+    if(tcsetattr(STDIN_FILENO,TCSANOW,&raw))return PageKey::End;
+    struct Restore {
+        termios mode;
+        ~Restore(){tcsetattr(STDIN_FILENO,TCSANOW,&mode);}
+    } restore{original};
+    std::string escape;
+    double escaped=0;
+#endif
+    while(!interrupted){
+        if(idle)idle();
+        if(terminal_rows()!=rows||terminal_columns()!=columns)return PageKey::Resized;
+#ifdef _WIN32
+        if(WaitForSingleObject(console,50)!=WAIT_OBJECT_0)continue;
+        INPUT_RECORD event{};
+        DWORD count=0;
+        if(!ReadConsoleInputW(console,&event,1,&count)||!count)return PageKey::End;
+        if(event.EventType!=KEY_EVENT||!event.Event.KeyEvent.bKeyDown)continue;
+        const WORD key=event.Event.KeyEvent.wVirtualKeyCode;
+        if(key==VK_RETURN||key==VK_SPACE||key==VK_RIGHT)return PageKey::Next;
+        if(key==VK_LEFT||key==VK_BACK)return PageKey::Back;
+        if(key==VK_ESCAPE||key=='Q')return PageKey::Close;
+#else
+        pollfd ready{STDIN_FILENO,POLLIN,0};
+        const int result=poll(&ready,1,50);
+        if(result<0&&errno!=EINTR)return PageKey::End;
+        if(result<=0){
+            if(escape=="\x1b"&&monotime()-escaped>=0.1)return PageKey::Close;
+            continue;
+        }
+        char key=0;
+        if(read(STDIN_FILENO,&key,1)!=1){input_closed=true;return PageKey::End;}
+        if(key=='\x1b'){escape="\x1b";escaped=monotime();continue;}
+        if(!escape.empty()){
+            escape+=key;
+            if(escape=="\x1b["||escape=="\x1bO"||(escape.size()<8&&!isalpha(static_cast<unsigned char>(key))&&key!='~'))continue;
+            const char last=key;
+            escape.clear();
+            if(last=='C')return PageKey::Next;
+            if(last=='D')return PageKey::Back;
+            continue;
+        }
+        if(key=='\r'||key=='\n'||key==' ')return PageKey::Next;
+        if(key==127||key==8)return PageKey::Back;
+        if(key=='q'||key=='Q')return PageKey::Close;
+        if(key==4){input_closed=true;return PageKey::End;}
+#endif
+    }
+    if(interrupted==SIGINT){interrupted=0;return PageKey::Close;}
+    return PageKey::End;
+}
+
 std::optional<int> terminal_choice(const std::vector<std::string> &items,int initial,int top,const std::function<void()> &on_idle,bool transient,bool inline_row,bool allow_escape,const std::function<void()> &on_resize){
     if(items.empty())return 0;
     if(input_closed||interrupted==SIGTERM)return -1;

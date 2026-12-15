@@ -27,6 +27,10 @@ export interface SessionMember {
   permission: MemberPermission;
   /** Speaks after every request ("join the discussion"); otherwise only when named. */
   join: boolean;
+  /** With join: speaks only after turns that changed files, and gives a verdict on them. */
+  review?: boolean;
+  /** When its review asks for changes, DeskCode makes them without being told (twice at most). */
+  autofix?: boolean;
   usage?: UsageCounts;
   cost_label?: string;
 }
@@ -44,6 +48,69 @@ export interface MemberInput {
   persona?: string;
   permission?: MemberPermission;
   join?: boolean;
+  review?: boolean;
+  autofix?: boolean;
+}
+
+/** What a review concludes. */
+export type Verdict = 'pass' | 'changes';
+
+/** The id DeskCode itself has among those who discuss. */
+export const MAIN_SEAT = 'main';
+export const DISCUSSION_ROUNDS = 3;
+
+export interface DiscussionSeat {
+  id: string;
+  name: string;
+  model?: string;
+}
+
+/** What one of them said in one round. */
+export interface DiscussionStatement {
+  round: number;
+  member_id: string;
+  name: string;
+  text: string;
+  status: 'speaking' | 'done' | 'failed' | 'skipped';
+  error?: string;
+  /** What it is looking at right now. */
+  activity?: string;
+}
+
+export type DiscussionStatus = 'running' | 'done' | 'cancelled' | 'failed';
+
+/** Steps of a discussion as they happen. */
+export interface DiscussionEvent {
+  session_id: string;
+  turn_id: string;
+  type: 'start' | 'round' | 'text' | 'activity' | 'done' | 'concluding' | 'conclusion' | 'end';
+  round?: number;
+  rounds?: number;
+  members?: DiscussionSeat[];
+  member_id?: string;
+  text?: string;
+  activity?: string;
+  status?: string;
+  error?: string;
+  conclusion?: string;
+}
+
+/** How a prompt is handled besides running it. */
+export interface PromptOptions {
+  mode?: Mode;
+  /** The members named in the prompt review this: a turn, "session" or "git". */
+  review?: string;
+  /** Several AIs discuss the prompt: member ids, MAIN_SEAT for DeskCode. */
+  discuss?: { rounds: number; members: string[] };
+}
+
+/** A saved conversation whose text contains what was searched for. */
+export interface SearchHit {
+  id: string;
+  title: string;
+  workspace: string;
+  updated: number;
+  snippet: string;
 }
 
 export interface MemberTurnEvent {
@@ -53,6 +120,7 @@ export interface MemberTurnEvent {
   name: string;
   status: 'done' | 'failed' | 'skipped';
   error?: string;
+  verdict?: Verdict;
 }
 
 export interface SessionSummary {
@@ -88,7 +156,7 @@ export interface AttachmentRecord {
 }
 
 export interface TranscriptEntry {
-  role: 'user' | 'assistant' | 'tool' | 'system';
+  role: 'user' | 'assistant' | 'tool' | 'system' | 'discussion';
   text: string;
   turn_id?: string;
   attachments?: AttachmentRecord[];
@@ -100,6 +168,14 @@ export interface TranscriptEntry {
   /** The member that said or did this; absent for DeskCode. */
   author?: string;
   author_name?: string;
+  verdict?: Verdict;
+  /** A request a review sent by itself: the first or second time. */
+  fix_round?: number;
+  /** A discussion: who sat down, what everyone said, how DeskCode closed it. */
+  rounds?: number;
+  members?: DiscussionSeat[];
+  statements?: DiscussionStatement[];
+  conclusion?: string;
 }
 
 export interface Todo {

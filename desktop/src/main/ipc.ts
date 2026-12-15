@@ -19,11 +19,12 @@ import {
   type SettingsPatch,
   type StreamStatus,
 } from '../shared/ipc';
-import { MEMBER_PERMISSIONS, MODES, type Mode, type PromptAttachment, type StreamEvent } from '../shared/protocol';
+import { DISCUSSION_ROUNDS, MEMBER_PERMISSIONS, MODES, type Mode, type PromptAttachment, type StreamEvent } from '../shared/protocol';
 import type { Daemon } from './daemon';
 import { TerminalManager } from './pty';
 import { EventBatcher, SessionStream } from './sse';
 import type { SettingsStore } from './settings';
+import { buildTime, checkForUpdate } from './update';
 
 class BadArgument extends Error {}
 
@@ -117,9 +118,30 @@ function memberInput(value: unknown): Record<string, unknown> {
     if (!(MEMBER_PERMISSIONS as readonly unknown[]).includes(input.permission)) throw new BadArgument('permission');
     body.permission = input.permission;
   }
-  if (input.join !== undefined) {
-    if (typeof input.join !== 'boolean') throw new BadArgument('join');
-    body.join = input.join;
+  for (const flag of ['join', 'review', 'autofix'] as const) {
+    if (input[flag] === undefined) continue;
+    if (typeof input[flag] !== 'boolean') throw new BadArgument(flag);
+    body[flag] = input[flag];
+  }
+  return body;
+}
+
+/** The options of a prompt, with only known fields. */
+function promptOptions(value: unknown): Record<string, unknown> {
+  if (value === undefined || value === null) return {};
+  const input = record(value);
+  const body: Record<string, unknown> = {};
+  const chosen = mode(input.mode);
+  if (chosen) body.mode = chosen;
+  if (input.review !== undefined) {
+    const review = text(input.review, 64);
+    if (!/^[A-Za-z0-9_-]+$/.test(review)) throw new BadArgument('review');
+    body.review = review;
+  }
+  if (input.discuss !== undefined) {
+    const discuss = record(input.discuss);
+    if (!Array.isArray(discuss.members) || discuss.members.length > 8) throw new BadArgument('discussion members');
+    body.discuss = { rounds: integer(discuss.rounds, 1, DISCUSSION_ROUNDS), members: discuss.members.map(memberId) };
   }
   return body;
 }
@@ -312,11 +334,11 @@ export class Backend {
         return this.call('POST', this.session(a, '/mode'), body);
       }
       case 'sendPrompt': {
-        const body: Record<string, unknown> = { prompt: text(b, 1_000_000), attachments: attachments(c) };
-        const chosen = mode(d);
-        if (chosen) body.mode = chosen;
+        const body: Record<string, unknown> = { prompt: text(b, 1_000_000), attachments: attachments(c), ...promptOptions(d) };
         return this.call('POST', this.session(a, '/prompt'), body, 60_000);
       }
+      case 'search':
+        return this.call('GET', `/api/search?q=${encodeURIComponent(text(a, 400))}`, undefined, 30_000);
       case 'approve': {
         const body: Record<string, unknown> = { request_id: text(b, 128), option: text(c, 64) };
         const feedback = optionalText(d, 4096);
@@ -400,6 +422,8 @@ export class Backend {
       case 'quit':
         app.quit();
         return undefined;
+      case 'checkForUpdate':
+        return checkForUpdate(app.getVersion());
       case 'platform':
         return {
           os: process.platform,
@@ -407,6 +431,7 @@ export class Backend {
           user: userName(),
           wayland: process.platform === 'linux' && !!process.env.WAYLAND_DISPLAY && this.settings.platform() !== 'x11',
           version: app.getVersion(),
+          built: buildTime(),
           e2e: this.options.e2e,
         };
     }

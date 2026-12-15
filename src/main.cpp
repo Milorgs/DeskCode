@@ -1020,6 +1020,72 @@ public:
         context_percent=p;
         refresh_composer();
     }
+    // First steps, pointed out on the real screen: a small card above the
+    // input box with an arrow to the row it is about. False: no room for it.
+    bool tour(){
+        if(!has_composer()||rows<16||columns<56)return false;
+        struct Step {const char *title,*detail,*typed;bool status;};
+        static constexpr Step steps[]={
+            {"在这里说你要做的事，按回车发送","@ 引用文件 · Alt+Enter 换行","",false},
+            {"改文件、跑命令之前会先问你","/perm 换批准方式 · Shift+Tab 先出计划","",true},
+            {"输入 / 打开操作面板","换模型、看状态、清空上下文都在里面","/",false},
+            {"几件事可以同时做","每件事在自己的 git worktree 里改，互不影响","/parallel 修复登录 | 补充测试",false},
+        };
+        constexpr int count=static_cast<int>(std::size(steps));
+        refresh_composer();
+        for(int index=0;index<count;){
+            const Step &step=steps[index];
+            // Where the arrow goes: the prompt, or the approval mode below it.
+            int column=4;
+            if(step.status)if(const size_t label=last_composer.find(tr("批准"));label!=std::string::npos)
+                column=std::min(columns-6,4+ui_width(std::string_view(last_composer).substr(0,label)));
+            const int width=std::min(columns-8,58),left=std::clamp(column-4,3,std::max(3,columns-width-2));
+            const int top=rows-10;
+            const auto at=[&](int row,int col,const std::string &text){printf("\033[%d;%dH%s",row,col,text.c_str());};
+            const auto line=[&](int row,const std::string &text,Tone tone,bool bold){
+                const std::string shown=ui_clip(text,width-6);
+                at(row,left,ui_paint(Tone::Accent,"│ ")+" "+ui_paint(tone,shown,bold)+std::string(static_cast<size_t>(std::max(0,width-4-ui_width(shown))),' ')+ui_paint(Tone::Accent,"│"));
+            };
+            const auto rule=[&](int row,const char *open,const char *close,int notch){
+                std::string text=open;
+                for(int i=1;i<width-1;i++)text+=i==notch?"┬":"─";
+                at(row,left,ui_paint(Tone::Accent,text+close));
+            };
+            fputs("\0337\033[?25l",stdout);
+            for(int row=top-1;row<rows-3;row++)printf("\033[%d;1H\033[2K",row);
+            rule(top,"╭","╮",-1);
+            at(top,left+3,ui_paint(Tone::Accent," "+std::to_string(index+1)+"/"+std::to_string(count)+" ",true));
+            line(top+1,tr(step.title),Tone::Plain,true);
+            line(top+2,tr(step.detail),Tone::Dim,false);
+            line(top+3,"",Tone::Dim,false);
+            line(top+4,tr(index+1<count?"回车 下一步 · Esc 跳过":"回车 开始使用"),Tone::Accent,false);
+            rule(top+5,"╰","╯",column-left);
+            at(top+6,column,ui_paint(Tone::Accent,step.status?"│":"▼",true));
+            const std::string typed=tr(step.typed);
+            printf("\033[%d;1H\033[2K",rows-2);
+            at(rows-2,1,std::string(tr("❯ "))+ui_paint(Tone::Accent,ui_clip(typed,columns-4)));
+            if(step.status){
+                // Down past the input box to the status row.
+                for(int row=rows-3;row<=rows-2;row++)at(row,column,ui_paint(Tone::Accent,"│",true));
+                at(rows-1,column,ui_paint(Tone::Accent,"▼",true));
+            }
+            fflush(stdout);
+            const PageKey key=terminal_page_key([&]{jobs.refresh();});
+            fputs("\0338\033[?25h",stdout);
+            if(key==PageKey::Resized){rows=terminal_rows();columns=terminal_columns();}
+            layout();
+            refresh_composer();
+            fflush(stdout);
+            if(key==PageKey::Resized){
+                if(!has_composer()||rows<16||columns<56)return false;
+                continue;
+            }
+            if(key==PageKey::Next)index++;
+            else if(key==PageKey::Back)index=std::max(0,index-1);
+            else break;
+        }
+        return true;
+    }
     bool active(const Conversation &item){
         JsonPtr states(jobs.snapshot());
         for(size_t i=0;i<alen(states.get());i++)if(iget(at(states.get(),i),"id",0)==item.job)return bget(at(states.get(),i),"active");
@@ -1251,7 +1317,7 @@ static void show_inline_status(const App &app){
 }
 static void show_inline_help(){
     const int width=terminal_columns()>0?std::min(std::max(terminal_columns()-6,36),88):76;
-    std::string box=ui_box(tr("对话快捷键与指令"),tr("  / 命令面板 · F2 模型 · F3 思考强度 · /undo 撤回 · /compact 压缩 · /sandbox [net] 沙箱/禁网 · /notify 桌面通知 · /commands 指令 · /skills 技能 · /plugins 插件 · /agents 子代理\n  Shift+Tab 或 /plan 计划模式 · /go 批准计划 · /rewind 回退 · /cost 用量 · /price 价格 · Ctrl+B 命令转后台\n  @词+Tab 补全工作区文件 · @文件[:行段] 附带内容 · /paste 贴图 · Alt+Enter 换行\n  鼠标滚轮 / ↑↓ 滚动对话 · PgUp/PgDn 翻页 · Ctrl+Home/End 首尾\n  Ctrl+P/Ctrl+N 或 Alt+↑/↓ 调出之前发送的需求 · Shift+拖动 选择文字\n  Ctrl+C 停止当前任务 · Ctrl+D 返回对话列表（任务在后台继续）"),width);
+    std::string box=ui_box(tr("对话快捷键与指令"),tr("  / 命令面板 · F2 模型 · F3 思考强度 · /undo 撤回 · /compact 压缩 · /sandbox [net] 沙箱/禁网 · /notify 桌面通知 · /commands 指令 · /skills 技能 · /plugins 插件 · /agents 子代理\n  /parallel 任务一 | 任务二 同时做几件事 · /tour 重看指引\n  Shift+Tab 或 /plan 计划模式 · /go 批准计划 · /rewind 回退 · /cost 用量 · /price 价格 · Ctrl+B 命令转后台\n  @词+Tab 补全工作区文件 · @文件[:行段] 附带内容 · /paste 贴图 · Alt+Enter 换行\n  鼠标滚轮 / ↑↓ 滚动对话 · PgUp/PgDn 翻页 · Ctrl+Home/End 首尾\n  Ctrl+P/Ctrl+N 或 Alt+↑/↓ 调出之前发送的需求 · Shift+拖动 选择文字\n  Ctrl+C 停止当前任务 · Ctrl+D 返回对话列表（任务在后台继续）"),width);
     std::string out="\n";
     for(size_t start=0;start<box.size();){
         auto end=box.find('\n',start);
@@ -1385,11 +1451,20 @@ static std::string set_price(App *a,std::string_view args){
 static void show_welcome(){
     std::string text="\n";
     text+="  "+ui_paint(Tone::Plain,tr("直接描述你要完成的事，例如："),true)+"\n";
-    for(const char *example:{"梳理这个项目的结构、入口和构建方式","运行测试，找出失败原因并修复","给 README 补一段安装与使用说明"}){
+    for(const char *example:{"梳理这个项目的结构、入口和构建方式","运行测试，找出失败原因并修复","/parallel 补充单元测试 | 更新 README（同时做几件事）"}){
         text+="    "+ui_paint(Tone::Accent,"›")+" "+ui_paint(Tone::Dim,tr(example))+"\n";
     }
     text+="\n  "+ui_paint(Tone::Dim,tr("/ 命令面板 · Shift+Tab 计划模式 · @+Tab 选文件 · /rewind 回退 · /undo 撤回 · Ctrl+D 返回"))+"\n";
     terminal_message(text);
+}
+// Shown once, on the first chat that has room for it; /tour repeats it.
+static void first_tour(App &app,ConversationScreen &screen){
+    if(env_value("DESK_NO_TOUR")||env_value("DESK_NO_ARROW"))return;
+    const std::string mark=std::string(app.config_dir)+"/tour.json";
+    std::error_code ec;
+    if(fs::exists(fs_path(mark),ec)||!screen.tour())return;
+    constexpr std::string_view seen="{\"terminal\":true}\n";
+    atomic_file(mark.c_str(),seen.data(),seen.size(),0600);
 }
 static bool chat(App *a,Tasks &jobs,Conversation *conversation=nullptr,ConversationScreen *screen=nullptr){
     if(screen)screen->select(conversation);
@@ -1406,6 +1481,7 @@ static bool chat(App *a,Tasks &jobs,Conversation *conversation=nullptr,Conversat
     }
     if(conversation&&!show_conversation_history(*a,*conversation))show_welcome();
     const bool guided=terminal_supports_ansi()&&!env_value("DESK_NO_ARROW");
+    if(guided&&screen)first_tour(*a,*screen);
     ChatDraft draft;
     std::vector<std::string> session_prompts;
     std::vector<std::string> *prompts=&session_prompts;
@@ -1597,6 +1673,14 @@ static bool chat(App *a,Tasks &jobs,Conversation *conversation=nullptr,Conversat
         };
         if(trimmed=="/status"){local_action(5);continue;}
         if(trimmed=="/help"){local_action(6);continue;}
+        if(trimmed=="/tour"){
+            if(!screen||!screen->tour())terminal_message(ui_paint(Tone::Warning,std::string("  ")+tr("窗口太小，放不下指引；请放大终端再试。"))+"\n");
+            continue;
+        }
+        if(trimmed=="/parallel"){
+            terminal_message("  "+ui_paint(Tone::Dim,tr("用法：/parallel 任务一 | 任务二 | 任务三（2 到 6 个；任务末尾可写 @模型配置名，交给不同的模型）"))+"\n");
+            continue;
+        }
         if(trimmed=="/clear"){local_action(4);continue;}
         if(trimmed=="/commands"){show_custom_commands(*a);continue;}
         if(trimmed=="/skills"){

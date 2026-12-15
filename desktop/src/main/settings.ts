@@ -4,7 +4,8 @@
 import { safeStorage } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { GuiSettings, Language, SettingsPatch, Theme } from '../shared/ipc';
+import { SAVED_MEMBER_LIMIT, type GuiSettings, type Language, type SavedMember, type SettingsPatch, type Theme } from '../shared/ipc';
+import { MEMBER_PERMISSIONS } from '../shared/protocol';
 
 interface StoredSettings {
   workspaces: string[];
@@ -17,6 +18,8 @@ interface StoredSettings {
   closeToTray: boolean;
   /** The "still running in the background" notice went out once already. */
   trayNoticeShown: boolean;
+  savedMembers: SavedMember[];
+  tourSeen: boolean;
 }
 
 const DEFAULTS: StoredSettings = {
@@ -29,6 +32,8 @@ const DEFAULTS: StoredSettings = {
   notifications: true,
   closeToTray: true,
   trayNoticeShown: false,
+  savedMembers: [],
+  tourSeen: false,
 };
 
 const MAX_WORKSPACES = 50;
@@ -53,6 +58,30 @@ export function cleanServeUrl(value: unknown): string {
   } catch {
     return '';
   }
+}
+
+/** Saved members with usable fields, one per name; serve checks them again when they join. */
+function cleanMembers(value: unknown): SavedMember[] {
+  if (!Array.isArray(value)) return [];
+  const members: SavedMember[] = [];
+  for (const item of value) {
+    const input = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    const name = typeof input.name === 'string' ? input.name.trim().slice(0, 100) : '';
+    const profile = typeof input.profile === 'string' ? input.profile.slice(0, 200) : '';
+    if (!name || !profile || members.some((member) => member.name === name)) continue;
+    members.push({
+      name,
+      profile,
+      persona: typeof input.persona === 'string' ? input.persona.slice(0, 4000) : '',
+      permission: oneOf(input.permission, MEMBER_PERMISSIONS, 'read'),
+      join: input.join !== false,
+      review: input.review === true,
+      autofix: input.autofix === true,
+      auto: input.auto === true,
+    });
+    if (members.length >= SAVED_MEMBER_LIMIT) break;
+  }
+  return members;
 }
 
 function normalize(raw: unknown): StoredSettings {
@@ -80,6 +109,8 @@ function normalize(raw: unknown): StoredSettings {
     notifications: typeof input.notifications === 'boolean' ? input.notifications : DEFAULTS.notifications,
     closeToTray: typeof input.closeToTray === 'boolean' ? input.closeToTray : DEFAULTS.closeToTray,
     trayNoticeShown: input.trayNoticeShown === true,
+    savedMembers: cleanMembers(input.savedMembers),
+    tourSeen: input.tourSeen === true,
   };
 }
 
@@ -120,6 +151,8 @@ export class SettingsStore {
       lastWorkspace: this.data.lastWorkspace,
       notifications: this.data.notifications,
       closeToTray: this.data.closeToTray,
+      savedMembers: this.data.savedMembers.map((member) => ({ ...member })),
+      tourSeen: this.data.tourSeen,
     };
   }
 

@@ -240,6 +240,9 @@ std::optional<int> terminal_choice(const std::vector<std::string> &items,int ini
                                    bool allow_escape=false,const std::function<void()> &on_resize={});
 std::vector<std::string> approval_choices(bool preview,bool allow_session_rule=false);
 char *input(const char *prompt,const char *fallback,bool secret);
+// One key on a page that only moves on, back or away; idle runs meanwhile.
+enum class PageKey {Next,Back,Close,End,Resized};
+PageKey terminal_page_key(const std::function<void()> &idle);
 void terminal_message(const std::string &text);
 void terminal_activity(const std::string &text);
 struct PastedChunk {

@@ -10,14 +10,17 @@ import type {
   HistoryEntry,
   McpServerStatus,
   MemberInput,
+  MemberPermission,
   Mode,
-  PromptAttachment,
   ModelInfo,
+  PromptAttachment,
+  PromptOptions,
   Provider,
   ProviderInput,
   ProviderPreset,
   ProvidersResponse,
   RewindResult,
+  SearchHit,
   SessionMember,
   SessionSnapshot,
   SessionSummary,
@@ -67,6 +70,32 @@ export interface GuiSettings {
   notifications: boolean;
   /** Closing the window only hides it; a tray icon brings it back and Quit ends the app. */
   closeToTray: boolean;
+  /** Members kept for later conversations; those with auto come along to every new one. */
+  savedMembers: SavedMember[];
+  /** The first-run tour was shown. */
+  tourSeen: boolean;
+}
+
+/** A member as the user keeps it, without the conversation it is in. */
+export interface SavedMember {
+  name: string;
+  persona: string;
+  profile: string;
+  permission: MemberPermission;
+  join: boolean;
+  review: boolean;
+  autofix: boolean;
+  auto: boolean;
+}
+
+export const SAVED_MEMBER_LIMIT = 24;
+
+/** What "check for updates" found. */
+export interface UpdateCheck {
+  current: string;
+  latest: string;
+  newer: boolean;
+  url: string;
 }
 
 export interface SettingsPatch {
@@ -78,6 +107,8 @@ export interface SettingsPatch {
   lastWorkspace?: string;
   notifications?: boolean;
   closeToTray?: boolean;
+  savedMembers?: SavedMember[];
+  tourSeen?: boolean;
 }
 
 export interface StreamStatus {
@@ -103,6 +134,8 @@ export interface PlatformInfo {
   user: string;
   wayland: boolean;
   version: string;
+  /** When this copy was built (ms); tells two builds of one version apart. */
+  built: number;
   e2e: boolean;
 }
 
@@ -130,7 +163,9 @@ export interface DeskApi {
   renameSession(id: string, title: string): Promise<ApiResult<unknown>>;
   closeSession(id: string, forget: boolean): Promise<ApiResult<{ closed: boolean; forgotten: boolean }>>;
   setMode(id: string, mode: Mode | null, noNet: boolean | null): Promise<ApiResult<unknown>>;
-  sendPrompt(id: string, prompt: string, attachments: PromptAttachment[], mode?: Mode): Promise<ApiResult<{ turn_id: string }>>;
+  sendPrompt(id: string, prompt: string, attachments: PromptAttachment[], options?: PromptOptions): Promise<ApiResult<{ turn_id: string }>>;
+  /** Saved conversations with this in their text. */
+  search(query: string): Promise<ApiResult<{ results: SearchHit[] }>>;
   approve(id: string, requestId: string, option: string, feedback?: string): Promise<ApiResult<unknown>>;
   cancel(id: string, clearQueue: boolean): Promise<ApiResult<unknown>>;
   rewind(id: string, turnId: string, files: boolean): Promise<ApiResult<RewindResult>>;
@@ -165,6 +200,10 @@ export interface DeskApi {
   settings(): Promise<GuiSettings>;
   updateSettings(patch: SettingsPatch): Promise<GuiSettings>;
   pickWorkspace(): Promise<string | null>;
+  /** Asks for files to attach; absolute paths. */
+  pickFiles(workspace: string): Promise<string[]>;
+  /** The path of a file dropped on the window; '' when it has none. */
+  pathOf(file: File): string;
   openExternal(url: string): Promise<void>;
   copyText(text: string): Promise<void>;
   /** A desktop notification; clicking it brings the window back to that session. */
@@ -175,6 +214,10 @@ export interface DeskApi {
   /** The window was hidden (closed into the background) or shown again. */
   onWindowShown(listener: (shown: boolean) => void): () => void;
   relaunch(): Promise<void>;
+  /** A newer copy was installed over the running one; a restart switches to it. */
+  onUpdateReady(listener: (ready: boolean) => void): () => void;
+  /** Asks GitHub for the latest release; only when the user wants to know. */
+  checkForUpdate(): Promise<ApiResult<UpdateCheck>>;
   /** Quits the app and the desk serve it started, also while it keeps running in the background. */
   quit(): Promise<void>;
   platform(): Promise<PlatformInfo>;
@@ -202,6 +245,7 @@ export const API_METHODS = [
   'closeSession',
   'setMode',
   'sendPrompt',
+  'search',
   'approve',
   'cancel',
   'rewind',
@@ -224,11 +268,13 @@ export const API_METHODS = [
   'settings',
   'updateSettings',
   'pickWorkspace',
+  'pickFiles',
   'openExternal',
   'copyText',
   'notify',
   'saveText',
   'relaunch',
+  'checkForUpdate',
   'quit',
   'platform',
 ] as const;
@@ -242,3 +288,4 @@ export const IPC_STREAM = 'desk:stream';
 export const IPC_TERMINAL = 'desk:terminal';
 export const IPC_FOCUS = 'desk:focus';
 export const IPC_WINDOW = 'desk:window';
+export const IPC_UPDATE = 'desk:update';
