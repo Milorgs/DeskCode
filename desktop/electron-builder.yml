@@ -1,0 +1,42 @@
+# AppImage build, run by CI (.github/workflows/test.yml, job "desktop"):
+#   npx electron-builder --linux AppImage --publish never
+# The renderer is bundled by electron-vite, so the only module the app
+# loads from node_modules at run time is node-pty (built beforehand with
+# `npm run pty`; Node-API, so no Electron-specific rebuild is needed).
+appId: org.milorgs.deskcode-desktop
+productName: DeskCode Desktop
+executableName: deskcode-desktop
+artifactName: DeskCode-Desktop-${version}-${arch}.${ext}
+directories:
+  output: dist
+  buildResources: resources
+files:
+  - package.json
+  - out/**/*
+  - resources/icon.png
+  - resources/icon.svg
+  - resources/icon-small.svg
+  - resources/tray.png
+  - "!**/node_modules/**/*.test.js"
+  - "!**/node_modules/**/*.map"
+asarUnpack:
+  - "**/*.node"
+# The app's own desk engine (resources/bin/desk), so the AppImage works
+# without the command-line version. CI puts a stripped build in engine/.
+extraResources:
+  - from: engine/desk
+    to: bin/desk
+npmRebuild: false
+linux:
+  target: AppImage
+  category: Development
+  icon: resources/icon.png
+  synopsis: Graphical client for the DeskCode coding agent
+  desktop:
+    entry:
+      Name: DeskCode Desktop
+      GenericName: AI Coding Assistant
+      Comment: Graphical client for the DeskCode coding agent
+      Categories: Development;IDE;
+      Keywords: AI;agent;code;DeskCode;desk;
+      StartupWMClass: org.milorgs.deskcode-desktop

@@ -1,0 +1,53 @@
+{
+  "name": "deskcode-desktop",
+  "productName": "DeskCode Desktop",
+  "version": "2.0.0",
+  "description": "DeskCode desktop client: a graphical front end for desk serve.",
+  "private": true,
+  "license": "MIT",
+  "author": "Milorgs",
+  "homepage": "https://github.com/Milorgs/DeskCode",
+  "main": "out/main/index.js",
+  "desktopName": "org.milorgs.deskcode-desktop.desktop",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "e2e": "electron-vite build && node scripts/e2e.mjs",
+    "pty": "node scripts/build-pty.mjs"
+  },
+  "optionalDependencies": {
+    "node-pty": "^1.1.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "electron": "^45.6.1",
+    "electron-vite": "^6.0.0",
+    "lucide-react": "^1.88.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "shiki": "^4.6.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2",
+    "zustand": "^5.1.0"
+  },
+  "allowScripts": {
+    "node-pty": false
+  }
+}

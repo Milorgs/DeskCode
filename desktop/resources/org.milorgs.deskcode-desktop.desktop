@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=DeskCode Desktop
+GenericName=AI Coding Assistant
+GenericName[zh_CN]=AI 编程助手
+Comment=Graphical client for the DeskCode coding agent
+Comment[zh_CN]=DeskCode 编程助手的图形界面
+Exec=@EXEC@
+Icon=org.milorgs.deskcode-desktop
+Terminal=false
+Categories=Development;IDE;
+Keywords=AI;agent;code;DeskCode;desk;
+Keywords[zh_CN]=AI;智能体;编程;代码;DeskCode;
+StartupNotify=true
+StartupWMClass=org.milorgs.deskcode-desktop
+SingleMainWindow=true
