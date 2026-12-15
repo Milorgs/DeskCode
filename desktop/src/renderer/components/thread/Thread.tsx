@@ -5,7 +5,11 @@ import type { SessionView, TimelineItem } from '../../state/events';
 import { useT } from '../../state/hooks';
 import { groupTimeline, speakerOf } from '../../state/timeline';
 import { openRewind } from '../../state/ui';
+import { changedFiles } from '../../state/changes';
+import { opensAsReview } from '../../lib/review';
 import { ApprovalCard } from '../approval/ApprovalCard';
+import { DiscussionBoard } from '../discussion/DiscussionBoard';
+import { ReviewCard } from '../review/ReviewCard';
 import { MemberAvatar } from '../members/MemberAvatar';
 import { RoundStatus, SpeakerLabel } from '../members/Speaker';
 import { retryTurn } from '../../state/store';
@@ -28,15 +32,28 @@ function Item({ item, view, last, latest }: { item: TimelineItem; view: SessionV
         <UserMessage
           text={item.text}
           attachments={item.attachments}
+          fixRound={item.fixRound}
           onRewind={idle && item.turnId && !view.closed ? () => openRewind(view.id, item.turnId) : undefined}
         />
       );
     }
+    case 'discussion':
+      return <DiscussionBoard item={item} last={last} idle={view.running.length === 0 && view.queue.length === 0 && !view.closed} />;
     case 'assistant':
       return (
         <div className="group/msg">
           <div data-testid="assistant-message">
-            <Markdown text={item.text} streaming={item.streaming} />
+            {item.author && (item.verdict || (item.streaming && opensAsReview(item.text))) ? (
+              <ReviewCard
+                text={item.text}
+                streaming={item.streaming}
+                verdict={item.verdict}
+                author={item.authorName ?? ''}
+                actionable={latest && view.running.length === 0 && view.queue.length === 0 && !view.closed}
+              />
+            ) : (
+              <Markdown text={item.text} streaming={item.streaming} />
+            )}
           </div>
           {!item.streaming && item.text.trim() && <MessageActions text={item.text} author={item.author ? item.authorName : undefined} always={latest} />}
         </div>
@@ -79,11 +96,21 @@ function Item({ item, view, last, latest }: { item: TimelineItem; view: SessionV
           durationMs={item.durationMs}
           error={item.error}
           last={last}
+          files={turnFiles(view, item)}
+          view={view}
+          turnId={item.turnId}
           onRetry={retry ? () => void retryTurn(view.id, item.turnId) : undefined}
         />
       );
     }
   }
+}
+
+/** Files the turn that ended here changed. */
+function turnFiles(view: SessionView, end: TimelineItem): number {
+  const to = view.items.indexOf(end);
+  const from = view.items.findLastIndex((item, index) => index < to && item.type === 'user');
+  return from < 0 ? 0 : changedFiles(view.items.slice(from, to)).length;
 }
 
 /** The name an item's speaker had when it spoke. */
@@ -109,14 +136,15 @@ export function Thread({ view }: { view: SessionView }) {
   const pinnedRef = useRef(true);
   const blocks = useMemo(() => groupTimeline(view.items), [view.items]);
 
-  // Follow new output while the view is at the bottom.
+  // Follow new output while the view is at the bottom, and stay there when
+  // a panel opens beside the conversation or the composer grows under it.
   useEffect(() => {
-    const element = content.current;
-    if (!element) return;
+    if (!content.current || !scroller.current) return;
     const observer = new ResizeObserver(() => {
       if (pinnedRef.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
     });
-    observer.observe(element);
+    observer.observe(content.current);
+    observer.observe(scroller.current);
     return () => observer.disconnect();
   }, []);
 
@@ -125,6 +153,18 @@ export function Thread({ view }: { view: SessionView }) {
     setPinned(true);
     if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   }, [view.id]);
+
+  // A request just sent is followed, wherever the view was.
+  const requests = view.queue.length + view.items.reduce((count, item) => count + (item.type === 'user' ? 1 : 0), 0);
+  const sent = useRef(requests);
+  useLayoutEffect(() => {
+    const more = requests > sent.current;
+    sent.current = requests;
+    if (!more) return;
+    pinnedRef.current = true;
+    setPinned(true);
+    if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+  }, [requests]);
 
   const onScroll = () => {
     const element = scroller.current;
@@ -135,6 +175,7 @@ export function Thread({ view }: { view: SessionView }) {
   };
 
   const lastTurnEnd = [...view.items].reverse().find((item) => item.type === 'turn_end' || item.type === 'user');
+  const lastDiscussion = view.items.findLast((item) => item.type === 'discussion' || item.type === 'user');
   // The latest reply keeps its copy and quote buttons in view once the session is idle.
   const idle = view.running.length === 0 && view.queue.length === 0;
   const latestReply = idle ? [...view.items].reverse().find((item) => item.type === 'assistant' || item.type === 'user') : undefined;
@@ -144,7 +185,8 @@ export function Thread({ view }: { view: SessionView }) {
 
   return (
     <div className="relative min-h-0 flex-1">
-      <div ref={scroller} onScroll={onScroll} className="h-full overflow-y-auto" data-testid="thread">
+      {/* At the bottom, the browser must not hold on to what was in view: its own scrolling would look like the reader's. */}
+      <div ref={scroller} onScroll={onScroll} className="h-full overflow-y-auto" style={{ overflowAnchor: pinned ? 'none' : 'auto' }} data-testid="thread">
         <div ref={content} className="mx-auto w-full max-w-3xl px-6 pt-6 pb-10">
           {view.items.length === 0 && view.queue.length === 0 && (
             <div className="pt-[18vh] text-center text-muted">
@@ -168,7 +210,7 @@ export function Thread({ view }: { view: SessionView }) {
                   {block.type === 'explore' ? (
                     <ExploreGroup block={block} workspace={view.summary.workspace} />
                   ) : (
-                    <Item item={block.item} view={view} last={block.item === lastTurnEnd} latest={block.item === latestReply} />
+                    <Item item={block.item} view={view} last={block.item === lastTurnEnd || block.item === lastDiscussion} latest={block.item === latestReply} />
                   )}
                 </div>
               </div>
@@ -194,6 +236,7 @@ export function Thread({ view }: { view: SessionView }) {
       {!pinned && (
         <button
           type="button"
+          data-testid="scroll-bottom"
           onClick={() => {
             pinnedRef.current = true;
             setPinned(true);

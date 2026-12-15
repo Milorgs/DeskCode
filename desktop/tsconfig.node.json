@@ -22,10 +22,12 @@
     "electron.vite.config.ts",
     "vitest.config.mts",
     "playwright.config.ts",
+    "playwright.smoke.config.ts",
     "src/main/**/*",
     "src/preload/**/*",
     "src/shared/**/*",
     "tests/e2e/**/*",
+    "tests/smoke/**/*",
     "tests/unit/main/**/*"
   ]
 }

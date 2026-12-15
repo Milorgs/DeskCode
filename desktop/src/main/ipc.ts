@@ -428,6 +428,7 @@ export class Backend {
         return {
           os: process.platform,
           home: os.homedir(),
+          configDir: path.join(process.env.XDG_CONFIG_HOME || (process.platform === 'win32' && process.env.LOCALAPPDATA) || path.join(os.homedir(), '.config'), 'desk-agent'),
           user: userName(),
           wayland: process.platform === 'linux' && !!process.env.WAYLAND_DISPLAY && this.settings.platform() !== 'x11',
           version: app.getVersion(),

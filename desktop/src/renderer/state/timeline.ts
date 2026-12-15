@@ -30,6 +30,7 @@ function isExplore(item: TimelineItem): boolean {
 /** Who an item belongs to: a member id, '' for DeskCode, null for neither. */
 export function speakerOf(item: TimelineItem): string | null {
   if (item.type === 'assistant' || item.type === 'thought' || item.type === 'tool') return item.author ?? '';
+  // A discussion names everyone on its own cards.
   return null;
 }
 

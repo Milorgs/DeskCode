@@ -14,7 +14,7 @@ export function SpeakerLabel({ author, name, view }: { author: string; name: str
       <MemberAvatar id={author || undefined} name={shown} size={20} main={!author} />
       <span
         className={`font-semibold ${author ? 'member-accent' : 'text-fg'}`}
-        style={author ? { ['--hue' as string]: memberHue(author) } : undefined}
+        style={author ? { ['--hue' as string]: memberHue(shown) } : undefined}
       >
         {shown}
       </span>
@@ -37,7 +37,7 @@ export function RoundStatus({ view }: { view: SessionView }) {
   return (
     <div className="fade-in flex flex-wrap items-center gap-x-3 gap-y-1.5 pl-7 text-xs text-muted" data-testid="round-status">
       {speaker && !talking && (
-        <span className="flex items-center gap-1.5" style={{ ['--hue' as string]: memberHue(speaker.id) }}>
+        <span className="flex items-center gap-1.5" style={{ ['--hue' as string]: memberHue(speaker.name) }}>
           <Spinner size={12} />
           <span className="member-accent font-medium">{speaker.name}</span>
           {t('members.thinking')}

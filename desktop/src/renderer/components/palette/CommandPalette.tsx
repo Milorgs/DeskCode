@@ -27,9 +27,12 @@ import {
   Users,
   FileDown,
   Power,
+  MessagesSquare,
+  TextSearch,
+  Signpost,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { MODES } from '../../../shared/protocol';
+import { MODES, type HistoryEntry, type SearchHit } from '../../../shared/protocol';
 import { basename } from '../../lib/format';
 import { fuzzyFilter } from '../../lib/fuzzy';
 import { SHORTCUTS } from '../../lib/shortcuts';
@@ -55,19 +58,22 @@ import {
   toggleNetwork,
   updateSettings,
   useStore,
+  openTable,
 } from '../../state/store';
 import { inviteMember, openDrawer, openRewind, toggleDrawer, useUi } from '../../state/ui';
 
-type Group = 'sessions' | 'commands' | 'history' | 'workspaces';
-const GROUPS: Group[] = ['sessions', 'commands', 'history', 'workspaces'];
+type Group = 'sessions' | 'commands' | 'history' | 'content' | 'workspaces';
+const GROUPS: Group[] = ['sessions', 'commands', 'history', 'content', 'workspaces'];
 /** Entries per group while nothing is typed. */
-const IDLE_LIMIT: Record<Group, number> = { sessions: 8, commands: 40, history: 6, workspaces: 6 };
+const IDLE_LIMIT: Record<Group, number> = { sessions: 8, commands: 40, history: 6, content: 0, workspaces: 6 };
 
 interface Entry {
   key: string;
   group: Group;
   label: string;
   detail?: string;
+  /** Where the words were found. */
+  snippet?: string;
   hint?: string;
   keywords?: string;
   icon: ReactNode;
@@ -118,6 +124,8 @@ function Palette({ initial }: { initial: string }) {
     command('members', t('cmd.members'), <Users size={iconSize} />, () => openDrawer('members'), SHORTCUTS.members, 'members ai team');
     if (view || state.draft) command('invite', t('cmd.inviteMember'), <UserPlus size={iconSize} />, inviteMember, undefined, 'member add invite ai');
     if (view && view.items.length > 0) command('export', t('cmd.export'), <FileDown size={iconSize} />, () => void exportConversation(view.id), undefined, 'export markdown save');
+    if (view || state.draft) command('discuss', t('cmd.discuss'), <MessagesSquare size={iconSize} />, () => openTable(), SHORTCUTS.discuss, 'discuss ai roundtable meeting');
+    if (view) command('find', t('cmd.find'), <TextSearch size={iconSize} />, () => useUi.setState({ finding: true }), SHORTCUTS.find, 'find search');
     command('changes', t('cmd.changes'), <FileDiff size={iconSize} />, () => openDrawer('changes'), SHORTCUTS.changes, 'diff git');
     command('terminal', t('cmd.terminal'), <SquareTerminal size={iconSize} />, () => openDrawer('terminal'), SHORTCUTS.terminal, 'shell');
     command('inspector', t('cmd.inspector'), <Info size={iconSize} />, () => openDrawer('inspector'), SHORTCUTS.inspector, 'mcp usage');
@@ -172,6 +180,7 @@ function Palette({ initial }: { initial: string }) {
     command('models', t('cmd.models'), <Cpu size={iconSize} />, () => openSettings('models'), undefined, 'model provider api key');
     command('settings', t('cmd.settings'), <Settings size={iconSize} />, () => openSettings(), SHORTCUTS.settings, 'preferences');
     command('shortcuts', t('cmd.shortcuts'), <Keyboard size={iconSize} />, () => useUi.setState({ shortcutsOpen: true }), SHORTCUTS.shortcuts, 'keys keyboard');
+    if (state.draft) command('tour', t('cmd.tour'), <Signpost size={iconSize} />, () => useUi.setState({ touring: true }), undefined, 'tour guide help');
     command('quit', t('cmd.quit'), <Power size={iconSize} />, () => quitApp(), SHORTCUTS.quit, 'quit exit tray background');
 
     // Saved conversations that are not open.
@@ -202,15 +211,54 @@ function Palette({ initial }: { initial: string }) {
     return out;
   }, [state, t]);
 
+  // Words inside saved conversations, looked up by serve once typing pauses.
+  const [hits, setHits] = useState<SearchHit[]>([]);
+  useEffect(() => {
+    const wanted = query.trim();
+    if (wanted.length < 2) {
+      setHits([]);
+      return;
+    }
+    let stale = false;
+    const timer = setTimeout(() => {
+      void window.desk.search(wanted).then((result) => {
+        if (!stale) setHits(result.ok ? result.data.results : []);
+      });
+    }, 180);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [query]);
+
   const shown = useMemo(() => {
     const result: Entry[] = [];
+    const listed = new Set(state.order.map((id) => state.sessions[id]?.summary.conversation_id));
     for (const group of GROUPS) {
+      if (group === 'content') {
+        for (const hit of query.trim().length < 2 ? [] : hits.slice(0, 12)) {
+          const open = state.order.find((id) => state.sessions[id]?.summary.conversation_id === hit.id);
+          result.push({
+            key: `t:${hit.id}`,
+            group,
+            label: hit.title || t('sidebar.untitled'),
+            snippet: hit.snippet,
+            detail: basename(hit.workspace),
+            icon: <TextSearch size={iconSize} />,
+            run: () => {
+              if (open && listed.has(hit.id)) selectSession(open);
+              else void resumeConversation({ id: hit.id, title: hit.title, workspace: hit.workspace, updated: hit.updated } as HistoryEntry);
+            },
+          });
+        }
+        continue;
+      }
       const members = entries.filter((entry) => entry.group === group);
       const matched = fuzzyFilter(members, query, (entry) => `${entry.label} ${entry.detail ?? ''} ${entry.keywords ?? ''}`, query.trim() ? 20 : IDLE_LIMIT[group]);
       result.push(...matched);
     }
     return result;
-  }, [entries, query]);
+  }, [entries, query, hits, state, t]);
 
   useEffect(() => setSelected(0), [query]);
   useEffect(() => {
@@ -283,7 +331,10 @@ function Palette({ initial }: { initial: string }) {
                   className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-[13px] ${index === selected ? 'bg-subtle' : ''}`}
                 >
                   <span className="shrink-0 text-muted">{entry.icon}</span>
-                  <span className="min-w-0 flex-1 truncate">{entry.label}</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{entry.label}</span>
+                    {entry.snippet && <span className="block truncate text-xs text-muted">{entry.snippet}</span>}
+                  </span>
                   {entry.detail && <span className="max-w-[40%] shrink-0 truncate text-xs text-faint">{entry.detail}</span>}
                   {entry.hint && <kbd>{entry.hint}</kbd>}
                 </button>

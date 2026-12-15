@@ -51,8 +51,16 @@ function loginShell(): string {
   }
 }
 
-/** $SHELL, the login shell, bash or sh: the first that exists. */
-export function pickShell(env: NodeJS.ProcessEnv, usable: (file: string) => boolean = runnable, login = loginShell): string {
+/** $SHELL, the login shell, bash or sh: the first that exists; PowerShell, then cmd, on Windows. */
+export function pickShell(env: NodeJS.ProcessEnv, usable: (file: string) => boolean = runnable, login = loginShell, platform: string = process.platform): string {
+  if (platform === 'win32') {
+    const system = env.SystemRoot ?? env.SYSTEMROOT ?? 'C:\\Windows';
+    const found = [
+      ...(env.ProgramFiles ? [path.win32.join(env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe')] : []),
+      path.win32.join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ].find((file) => usable(file));
+    return found ?? env.ComSpec ?? path.win32.join(system, 'System32', 'cmd.exe');
+  }
   const candidates = [env.SHELL ?? '', login(), '/bin/bash', '/bin/sh'];
   return candidates.find((file) => path.isAbsolute(file) && usable(file)) ?? '/bin/sh';
 }
@@ -133,7 +141,8 @@ export class TerminalManager {
     const shell = pickShell(env);
     let child: IPty;
     try {
-      child = pty.spawn(shell, [], { name: 'xterm-256color', cols, rows, cwd, env: terminalEnv(env, this.version) });
+      // Login shells on macOS read the files that set PATH up.
+      child = pty.spawn(shell, process.platform === 'darwin' ? ['-l'] : [], { name: 'xterm-256color', cols, rows, cwd, env: terminalEnv(env, this.version) });
     } catch (error) {
       return { ok: false, status: 500, error: error instanceof Error ? error.message : String(error) };
     }

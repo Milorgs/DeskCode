@@ -355,6 +355,7 @@ constexpr size_t EVENT_LOG_BYTES=16*1024*1024;
 constexpr size_t SUBSCRIBER_BYTES=32*1024*1024;
 constexpr size_t SUBAGENT_LIMIT=32;
 constexpr size_t MEMBER_LIMIT=8;
+constexpr size_t SESSION_LIMIT=32;
 // A review sends DeskCode back at most this many times on its own.
 constexpr int FIX_ROUNDS=2;
 constexpr int DISCUSSION_ROUNDS=3;
@@ -2133,7 +2134,7 @@ void handle_serve_client(ServeState &st,SockFd cfd){
         put(r.get(),"protocol",json_object_new_int(2));
         J *capabilities=arr();
         for(const char *name:{"history","events.update","events.replay","session_meta","approval.options","approval.feedback",
-                              "attachments","rewind","compact","model","files","changes","git","providers","mcp","commands","subagents","thoughts","members","review","discussion"})
+                              "attachments","rewind","compact","model","files","changes","git","providers","mcp","commands","subagents","thoughts","members","review","discussion","search"})
             add(capabilities,str(name));
         put(r.get(),"capabilities",capabilities);
         put(r.get(),"workspace",str(st.base.root));
@@ -2194,6 +2195,14 @@ void handle_serve_client(ServeState &st,SockFd cfd){
         reply(cfd,200,r.get());
         return;
     }
+    if(req.method=="GET"&&req.path=="/api/search"){
+        const std::string query=query_text(req,"q");
+        if(query.empty()||query.size()>400||!valid_utf8(query)){reply_error(cfd,400,tr("搜索内容须为 1 到 400 字节。"));return;}
+        JsonPtr r(obj());
+        put(r.get(),"results",history_search(st.base,query,30));
+        reply(cfd,200,r.get());
+        return;
+    }
     if(req.method=="GET"&&req.path=="/api/config/providers"){
         JsonPtr store=st.store_now();
         const std::string active=sget(store.get(),"active_profile");
@@ -2230,7 +2239,7 @@ void handle_serve_client(ServeState &st,SockFd cfd){
     }
     if(req.method=="POST"&&req.path=="/api/config/models"){
         JsonPtr body=parse_body(req);
-        if(!body){reply_error(cfd,400,"Invalid JSON body");return;}
+        if(!body){reply_error(cfd,400,tr("请求内容不是有效的 JSON。"));return;}
         ScratchApp scratch(st.base,"");
         if(store_load(&scratch.app)){reply_error(cfd,500,scratch.app.error);return;}
         const std::string protocol=sget(body.get(),"protocol");
@@ -2258,7 +2267,7 @@ void handle_serve_client(ServeState &st,SockFd cfd){
     }
     if(req.method=="POST"&&req.path=="/api/config/providers"){
         JsonPtr body=parse_body(req);
-        if(!body){reply_error(cfd,400,"Invalid JSON body");return;}
+        if(!body){reply_error(cfd,400,tr("请求内容不是有效的 JSON。"));return;}
         ProfileEdit edit;
         edit.original=sget(body.get(),"original");
         edit.name=sget(body.get(),"profile");
@@ -2295,7 +2304,7 @@ void handle_serve_client(ServeState &st,SockFd cfd){
             rc=store_delete_profile(&scratch.app,name.c_str(),status);
         }else{
             JsonPtr body=parse_body(req);
-            if(!body){reply_error(cfd,400,"Invalid JSON body");return;}
+            if(!body){reply_error(cfd,400,tr("请求内容不是有效的 JSON。"));return;}
             std::lock_guard clock(st.config_mutex);
             rc=store_set_active(&scratch.app,sget(body.get(),"profile"),status);
         }
@@ -2314,7 +2323,7 @@ void handle_serve_client(ServeState &st,SockFd cfd){
         if(!sid.empty()){
             std::shared_ptr<SharedSession> sess;
             {std::lock_guard glock(st.mutex);if(auto it=st.sessions.find(sid);it!=st.sessions.end())sess=it->second;}
-            if(!sess){reply_error(cfd,404,"Session not found");return;}
+            if(!sess){reply_error(cfd,404,tr("会话不存在或已关闭。"));return;}
             std::lock_guard slock(sess->mutex);
             workspace=sess->workspace;
             if(sess->mcp)running.reset(copy(sess->mcp.get()));
@@ -2388,13 +2397,13 @@ void handle_serve_client(ServeState &st,SockFd cfd){
         }
         if(req.method=="POST"){
             JsonPtr body=parse_body(req);
-            if(!body){reply_error(cfd,400,"Invalid JSON body");return;}
+            if(!body){reply_error(cfd,400,tr("请求内容不是有效的 JSON。"));return;}
             std::shared_ptr<SharedSession> created;
             std::string error;
             int status=0;
             {
                 std::lock_guard glock(st.mutex);
-                if(st.sessions.size()>=16){reply_error(cfd,429,"Maximum of 16 active sessions reached.");return;}
+                if(st.sessions.size()>=SESSION_LIMIT){reply_error(cfd,429,tr("同时打开的会话太多了，请先关闭几个（对话仍保存在历史里）。"));return;}
                 created=st.create_session(body.get(),error,status);
             }
             if(!created){
@@ -2423,7 +2432,7 @@ void handle_serve_client(ServeState &st,SockFd cfd){
             auto it=st.sessions.find(sid);
             if(it!=st.sessions.end())sess=it->second;
         }
-        if(!sess){reply_error(cfd,404,"Session not found");return;}
+        if(!sess){reply_error(cfd,404,tr("会话不存在或已关闭。"));return;}
 
         if(action.empty()&&req.method=="GET"){
             JsonPtr snap;
@@ -2458,7 +2467,7 @@ void handle_serve_client(ServeState &st,SockFd cfd){
                 auto it=st.sessions.find(sid);
                 if(it!=st.sessions.end()&&it->second==sess){st.sessions.erase(it);removed=true;}
             }
-            if(!removed){reply_error(cfd,404,"Session not found");return;}
+            if(!removed){reply_error(cfd,404,tr("会话不存在或已关闭。"));return;}
             st.stop_session(sess);
             bool forgotten=false;
             if(forget){
@@ -2481,7 +2490,7 @@ void handle_serve_client(ServeState &st,SockFd cfd){
             bool skip=false;
             if(mid.ends_with("/skip")){mid.resize(mid.size()-5);skip=true;}
             JsonPtr body=req.method=="DELETE"?JsonPtr(obj()):parse_body(req);
-            if(!body){reply_error(cfd,400,"Invalid JSON body");return;}
+            if(!body){reply_error(cfd,400,tr("请求内容不是有效的 JSON。"));return;}
             JsonPtr store=st.store_now();
             J *profiles=get(store.get(),"profiles");
             int status=200;
@@ -2591,7 +2600,7 @@ void handle_serve_client(ServeState &st,SockFd cfd){
             JsonPtr body=parse_body(req);
             const std::string prompt=sget(body.get(),"prompt");
             J *attachments=get(body.get(),"attachments");
-            if((prompt.empty()&&!alen(attachments))||prompt.size()>262144||!valid_utf8(prompt)){reply_error(cfd,400,"Prompt must be 1..262144 bytes.");return;}
+            if((prompt.empty()&&!alen(attachments))||prompt.size()>262144||!valid_utf8(prompt)){reply_error(cfd,400,tr("需求太长了：最多 256 KB。长日志可以存成文件，再用 @ 引用。"));return;}
             if(alen(attachments)>8){reply_error(cfd,400,tr("附件最多 8 个。"));return;}
             std::string workspace;
             {std::lock_guard slock(sess->mutex);workspace=sess->workspace;}
@@ -2912,12 +2921,22 @@ int serve_main(App &app,int argc,char **argv,int first){
     }
 #endif
     const int actual_port=ntohs(addr.sin_port);
-#ifndef _WIN32
-    // The desktop app starts serve with DESK_SERVE_WATCH_PARENT=1: if the app
-    // dies without stopping it, serve exits too instead of keeping its
-    // conversations locked.
+    // The desktop app starts serve with DESK_SERVE_WATCH_PARENT=1 (its process
+    // id on Windows): if the app dies without stopping it, serve exits too
+    // instead of keeping its conversations locked.
     std::atomic<bool> watch_stop{false};
     std::thread parent_watch;
+#ifdef _WIN32
+    if(const char *watch=env_value("DESK_SERVE_WATCH_PARENT");watch&&*watch){
+        const DWORD pid=strtoul(watch,nullptr,10);
+        if(HANDLE parent=pid>1?OpenProcess(SYNCHRONIZE,FALSE,pid):nullptr)
+            parent_watch=std::thread([parent,&watch_stop]{
+                while(!watch_stop.load(std::memory_order_relaxed)&&!interrupted.load(std::memory_order_relaxed))
+                    if(WaitForSingleObject(parent,300)==WAIT_OBJECT_0){interrupted=1;break;}
+                CloseHandle(parent);
+            });
+    }
+#else
     if(const char *watch=env_value("DESK_SERVE_WATCH_PARENT");watch&&!strcmp(watch,"1")){
         const pid_t parent=getppid();
         parent_watch=std::thread([parent,&watch_stop]{
@@ -2927,12 +2946,12 @@ int serve_main(App &app,int argc,char **argv,int first){
             }
         });
     }
+#endif
     struct WatchJoin {
         std::atomic<bool> &stop;
         std::thread &thread;
         ~WatchJoin(){stop=true;if(thread.joinable())thread.join();}
     } watch_join{watch_stop,parent_watch};
-#endif
     ServeState state{app,token,actual_port,{},0,0,{},{}};
     if(initial_session){
         std::lock_guard glock(state.mutex);

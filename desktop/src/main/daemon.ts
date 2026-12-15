@@ -3,7 +3,8 @@
 // A managed serve gets a fresh 256-bit token through DESK_SERVE_TOKEN: other
 // local users can read a process's command line but not its environment.
 // It listens on 127.0.0.1 with a random port that it writes to a private
-// port file, and DESK_SERVE_WATCH_PARENT makes it exit if this app dies.
+// port file, and DESK_SERVE_WATCH_PARENT makes it exit if this app dies
+// (Windows has no parent to ask for, so it gets this app's process id).
 import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -208,7 +209,7 @@ export class Daemon extends EventEmitter {
       const lang = language === 'zh' || language === 'en' ? ['--lang', language] : [];
       child = spawn(bin, [...lang, 'serve', '--port', '0', '--port-file', portFile, '--no-session'], {
         cwd: os.homedir(),
-        env: { ...process.env, DESK_SERVE_TOKEN: token, DESK_SERVE_WATCH_PARENT: '1' },
+        env: { ...process.env, DESK_SERVE_TOKEN: token, DESK_SERVE_WATCH_PARENT: process.platform === 'win32' ? String(process.pid) : '1' },
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });

@@ -344,6 +344,9 @@ const char *reasoning_name(const char *effort);
 int approve(App *a,const char *description,Operation operation=Operation::Other,const char *title=nullptr);
 // Saved conversations of a workspace (app.root unless given), newest first.
 J *history_list(const App &app,const char *workspace=nullptr);
+// Saved conversations of every workspace whose text contains query (letter
+// case aside), newest first: {id,title,workspace,updated,snippet}.
+J *history_search(const App &app,std::string_view query,size_t limit);
 // Metadata of one saved conversation (with "id"), or null.
 J *history_meta(const App &app,const std::string &id);
 // Workspaces that have saved conversations: workspace, conversations,

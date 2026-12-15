@@ -21,8 +21,8 @@
   --color-danger-soft: var(--danger-soft);
   --color-plan: var(--plan);
   --color-plan-soft: var(--plan-soft);
-  --font-sans: 'Inter', 'Noto Sans CJK SC', 'Noto Sans', system-ui, sans-serif;
-  --font-mono: 'JetBrains Mono', 'Hack', 'Noto Sans Mono', 'Noto Sans Mono CJK SC', 'DejaVu Sans Mono', ui-monospace, monospace;
+  --font-sans: 'Inter', -apple-system, 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', 'Noto Sans', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Menlo', 'Cascadia Mono', 'Consolas', 'Hack', 'Noto Sans Mono', 'Noto Sans Mono CJK SC', 'DejaVu Sans Mono', ui-monospace, monospace;
 }
 
 :root {
@@ -425,6 +425,120 @@
   }
   .member-ring {
     box-shadow: 0 0 0 1.5px hsl(var(--hue) 80% 65% / 0.55);
+  }
+}
+
+/* Cards of a discussion: each in the colour of who speaks, DeskCode in the accent. */
+.seat-name {
+  color: hsl(var(--hue) 60% 36%);
+}
+.seat[data-main] .seat-name {
+  color: var(--fg);
+}
+.seat-live {
+  border-color: hsl(var(--hue) 70% 50% / 0.45);
+  box-shadow: 0 0 0 3px hsl(var(--hue) 70% 50% / 0.1);
+}
+.seat[data-main].seat-live {
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.seat-body .markdown > :first-child,
+.conclusion .markdown > :first-child {
+  margin-top: 0;
+}
+.seat-body .markdown > :last-child {
+  margin-bottom: 0;
+}
+.seat-cut {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 40px), transparent);
+}
+.conclusion .markdown h3 {
+  font-size: 13px;
+  margin: 0.9em 0 0.25em;
+}
+@media (prefers-color-scheme: dark) {
+  .seat-name {
+    color: hsl(var(--hue) 80% 76%);
+  }
+}
+
+/* macOS: the window's buttons sit in the first header, which also moves the window. */
+html[data-platform='mac'] .sidebar-head,
+html[data-platform='mac'] [data-testid='session-header'] {
+  -webkit-app-region: drag;
+}
+html[data-platform='mac'] .sidebar-head :is(button, input),
+html[data-platform='mac'] [data-testid='session-header'] :is(button, input, [role='menu']) {
+  -webkit-app-region: no-drag;
+}
+html[data-platform='mac'] .sidebar-head {
+  padding-left: 86px;
+}
+html[data-platform='mac'] [data-testid='session-header'][data-first] {
+  padding-left: 92px;
+}
+
+/* Find in the conversation. */
+::highlight(find) {
+  background: color-mix(in srgb, var(--warning) 34%, transparent);
+}
+::highlight(find-current) {
+  background: var(--warning);
+  color: #1d1d21;
+}
+
+/* The first-run guide: a pointer that walks from one thing to the next. */
+.tour-hole {
+  position: fixed;
+  border-radius: 18px;
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--accent) 75%, transparent),
+    0 0 0 200vmax rgb(12 12 20 / 0.42);
+  transition: all 420ms cubic-bezier(0.3, 0.8, 0.3, 1);
+}
+.tour-pointer {
+  position: fixed;
+  filter: drop-shadow(0 3px 6px rgb(0 0 0 / 0.35));
+  transition:
+    left 520ms cubic-bezier(0.3, 0.8, 0.3, 1),
+    top 520ms cubic-bezier(0.3, 0.8, 0.3, 1);
+  animation: tour-tap 1.8s ease-in-out infinite;
+}
+@keyframes tour-tap {
+  0%,
+  60%,
+  100% {
+    transform: none;
+  }
+  30% {
+    transform: translate(3px, 4px);
+  }
+}
+.tour-arrow {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  margin-left: -6px;
+  background: var(--elevated);
+  border: 1px solid var(--line);
+  transform: rotate(45deg);
+}
+.tour-arrow[data-side='below'] {
+  top: -7px;
+  border-right-color: transparent;
+  border-bottom-color: transparent;
+}
+.tour-arrow[data-side='above'] {
+  bottom: -7px;
+  border-top-color: transparent;
+  border-left-color: transparent;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tour-hole,
+  .tour-pointer {
+    transition: none;
+    animation: none;
   }
 }
 

@@ -1,12 +1,13 @@
-# AppImage build, run by CI (.github/workflows/test.yml, job "desktop"):
-#   npx electron-builder --linux AppImage --publish never
-# The renderer is bundled by electron-vite, so the only module the app
-# loads from node_modules at run time is node-pty (built beforehand with
-# `npm run pty`; Node-API, so no Electron-specific rebuild is needed).
+# Packages of DeskCode Desktop, built by CI (.github/workflows/test.yml):
+#   npx electron-builder@26 --linux AppImage | --win nsis zip | --mac dmg zip
+# The renderer is bundled by electron-vite, so the only module the app loads
+# from node_modules at run time is node-pty. It ships ready builds for Windows
+# and macOS; on Linux `npm run pty` builds it beforehand (Node-API, so no
+# Electron-specific rebuild is needed).
 appId: org.milorgs.deskcode-desktop
 productName: DeskCode Desktop
 executableName: deskcode-desktop
-artifactName: DeskCode-Desktop-${version}-${arch}.${ext}
+artifactName: DeskCode-Desktop-${version}-${os}-${arch}.${ext}
 directories:
   output: dist
   buildResources: resources
@@ -15,23 +16,31 @@ files:
   - out/**/*
   - resources/icon.png
   - resources/icon.svg
-  - resources/icon-small.svg
+  - resources/icon.ico
   - resources/tray.png
+  - resources/trayTemplate*.png
   - "!**/node_modules/**/*.test.js"
   - "!**/node_modules/**/*.map"
+  - "!**/node_modules/node-pty/{src,deps,third_party,scripts,build/**/obj*}/**"
+  - "!**/node_modules/node-pty/prebuilds/**/*.pdb"
 asarUnpack:
-  - "**/*.node"
-# The app's own desk engine (resources/bin/desk), so the AppImage works
-# without the command-line version. CI puts a stripped build in engine/.
+  - "**/node_modules/node-pty/**"
+# The app's own desk engine (resources/bin/desk or desk.exe), so a package
+# works without the command-line version. CI puts the release's in engine/.
 extraResources:
-  - from: engine/desk
-    to: bin/desk
+  - from: engine
+    to: bin
+    filter:
+      - desk
+      - desk.exe
 npmRebuild: false
 linux:
   target: AppImage
   category: Development
   icon: resources/icon.png
   synopsis: Graphical client for the DeskCode coding agent
+  files:
+    - "!**/node_modules/node-pty/prebuilds/**"
   desktop:
     entry:
       Name: DeskCode Desktop
@@ -40,3 +49,36 @@ linux:
       Categories: Development;IDE;
       Keywords: AI;agent;code;DeskCode;desk;
       StartupWMClass: org.milorgs.deskcode-desktop
+win:
+  target:
+    - nsis
+    - zip
+  icon: resources/icon.ico
+  files:
+    - "!**/node_modules/node-pty/prebuilds/darwin-*/**"
+nsis:
+  # For the current user, no administrator needed.
+  oneClick: false
+  perMachine: false
+  allowElevation: false
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+  shortcutName: DeskCode Desktop
+  artifactName: DeskCode-Desktop-${version}-win-${arch}-setup.${ext}
+mac:
+  target:
+    - dmg
+    - zip
+  icon: resources/icon.png
+  category: public.app-category.developer-tools
+  minimumSystemVersion: "12.0"
+  # No Apple developer certificate: signed ad hoc, which Apple silicon
+  # requires to run it at all. The README says how to open it the first time.
+  identity: "-"
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  files:
+    - "!**/node_modules/node-pty/prebuilds/win32-*/**"
+dmg:
+  title: DeskCode Desktop ${version}
+  writeUpdateInfo: false

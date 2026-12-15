@@ -1,10 +1,13 @@
 import { Fragment } from 'react';
-import { LOCAL_KEYS, SHORTCUTS, type ShortcutId } from '../../lib/shortcuts';
+import { isMac } from '../../lib/platform';
+import { LOCAL_KEYS, SHORTCUTS, shown, type ShortcutId } from '../../lib/shortcuts';
 import { useT } from '../../state/hooks';
 import { useUi } from '../../state/ui';
 import { Dialog } from './Dialog';
 
 function Keys({ keys }: { keys: string }) {
+  // "⇧⌘D" is one sign on macOS; elsewhere each key gets its own.
+  if (isMac) return <kbd>{keys}</kbd>;
   return (
     <span className="flex shrink-0 items-center gap-1">
       {keys.split('+').map((key, index) => (
@@ -21,8 +24,11 @@ const GLOBAL: ShortcutId[] = [
   'palette',
   'newSession',
   'focusComposer',
+  'discuss',
+  'find',
   'previousSession',
   'nextSession',
+  'toggleSidebar',
   'toggleDrawer',
   'members',
   'changes',
@@ -43,7 +49,7 @@ export function ShortcutsDialog() {
     ...(['composer', 'approval', 'terminal'] as const).map((area) => ({
       title: t(`shortcuts.${area}`),
       rows: LOCAL_KEYS.filter((entry) => entry.label === area).map((entry) => ({
-        keys: entry.keys,
+        keys: shown(entry.keys),
         label: t(`shortcut.local.${entry.what}` as 'shortcut.local.send'),
       })),
     })),

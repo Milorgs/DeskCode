@@ -10,7 +10,7 @@ export function MemberAvatar({ id, name, size = 22, main = false }: { id?: strin
   return (
     <span
       className="member-avatar inline-flex shrink-0 items-center justify-center rounded-full leading-none font-semibold"
-      style={{ ...style, ['--hue' as string]: memberHue(id) }}
+      style={{ ...style, ['--hue' as string]: memberHue(name) }}
       aria-hidden
     >
       {initial(name)}

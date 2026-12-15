@@ -914,19 +914,41 @@ bool parallel_request(std::string_view text){
     return text=="/parallel"||text.starts_with("/parallel ")||text.starts_with("/parallel\n");
 }
 
+namespace {
+// The saved model configurations. A conversation's worker process only gets
+// its own model, so there they are read from settings.json.
+JsonPtr saved_profiles(const App &app){
+    if(J *profiles=get(app.store,"profiles");profiles&&json_object_object_length(profiles))return JsonPtr(copy(profiles));
+    size_t size=0;
+    std::unique_ptr<char,decltype(&free)> text(read_bytes((std::string(app.config_dir)+"/settings.json").c_str(),524288,&size),free);
+    JsonPtr store(text?json_tokener_parse(text.get()):nullptr);
+    J *profiles=get(store.get(),"profiles");
+    return JsonPtr(profiles?copy(profiles):obj());
+}
+
+// "Read src/a.py" as the terminal says it in the language in use.
+std::string lane_activity(const std::string &title){
+    static constexpr const char *verbs[][2]={
+        {"Read ","读取 "},{"Write ","写入 "},{"Edit ","修改 "},{"List ","列出 "},{"Search ","搜索 "},{"Run ","运行 "},{"Outline ","查看大纲 "},{"Fetch ","读取网页 "}};
+    if(!strcmp(language_code(),"en"))return title;
+    for(const auto &verb:verbs)if(title.starts_with(verb[0]))return verb[1]+title.substr(strlen(verb[0]));
+    return title;
+}
+}
+
 std::vector<ParallelTask> parse_parallel(const App &app,std::string text){
     text.erase(0,strlen("/parallel"));
     // Chinese input methods type the full-width bar.
     constexpr std::string_view wide_bar="｜";
     for(size_t at=text.find(wide_bar);at!=std::string::npos;at=text.find(wide_bar,at))text.replace(at,wide_bar.size(),"|");
     std::vector<ParallelTask> tasks;
-    J *profiles=get(app.store,"profiles");
+    const JsonPtr profiles=saved_profiles(app);
     for(size_t start=0;start<=text.size();){
         const size_t end=std::min(text.find_first_of("|\n",start),text.size());
         std::string part=trim_str(std::string_view(text).substr(start,end-start));
         start=end+1;
         ParallelTask task;
-        if(const size_t at=part.rfind('@');at!=std::string::npos&&(at==0||part[at-1]==' ')&&get(profiles,part.substr(at+1).c_str())){
+        if(const size_t at=part.rfind('@');at!=std::string::npos&&(at==0||part[at-1]==' ')&&get(profiles.get(),part.substr(at+1).c_str())){
             task.profile=part.substr(at+1);
             part=trim_str(part.substr(0,at));
         }
@@ -954,6 +976,7 @@ int run_parallel(App &app,const char *request){
     top=trim_str(top);
 
     std::vector<Lane> lanes(tasks.size());
+    const JsonPtr profiles=saved_profiles(app);
     std::string preview;
     for(size_t i=0;i<tasks.size();i++){
         Lane &lane=lanes[i];
@@ -962,7 +985,7 @@ int run_parallel(App &app,const char *request){
         JsonPtr config(copy(app.config));
         if(!tasks[i].profile.empty()){
             App probe{};
-            J *profile=get(get(app.store,"profiles"),tasks[i].profile.c_str());
+            J *profile=get(profiles.get(),tasks[i].profile.c_str());
             if(config_valid(&probe,profile))return refuse(tasks[i].profile+": "+probe.error);
             config.reset(copy(profile));
         }
@@ -1042,7 +1065,7 @@ int run_parallel(App &app,const char *request){
             lane.spec->observer=[&,i](J *event){
                 if(!strcmp(sget(event,"status"),"running")){
                     std::lock_guard lock(mutex);
-                    lanes[i].now=sget(event,"title");
+                    lanes[i].now=lane_activity(sget(event,"title"));
                     lanes[i].steps=iget(event,"step",0);
                     say("  "+tag(i)+" "+ui_paint(Tone::Dim,ui_fit("▸ "+lanes[i].now,8)));
                     changed.notify_all();

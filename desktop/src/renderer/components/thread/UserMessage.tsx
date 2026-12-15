@@ -1,4 +1,4 @@
-import { FileText, Image as ImageIcon, RotateCcw } from 'lucide-react';
+import { CornerDownRight, FileText, Image as ImageIcon, RotateCcw } from 'lucide-react';
 import type { AttachmentRecord } from '../../../shared/protocol';
 import { useT } from '../../state/hooks';
 
@@ -20,11 +20,14 @@ export function UserMessage({
   text,
   attachments,
   queued,
+  fixRound,
   onRewind,
 }: {
   text: string;
   attachments: AttachmentRecord[];
   queued?: boolean;
+  /** A review sent this by itself, the first or second time. */
+  fixRound?: number;
   onRewind?: () => void;
 }) {
   const t = useT();
@@ -45,6 +48,12 @@ export function UserMessage({
         )}
         <div className={`selectable rounded-2xl rounded-tr-md bg-subtle px-3.5 py-2 whitespace-pre-wrap break-words ${queued ? 'opacity-60' : ''}`}>{text}</div>
       </div>
+      {!!fixRound && (
+        <span className="mt-1 inline-flex items-center gap-1 text-xs text-faint" data-testid="sent-back">
+          <CornerDownRight size={12} />
+          {t('review.sentBack', { round: fixRound })}
+        </span>
+      )}
       {queued && <span className="mt-1 text-xs text-faint">{t('thread.queued')}</span>}
     </div>
   );

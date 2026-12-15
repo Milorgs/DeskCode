@@ -1,8 +1,9 @@
-import { ChevronDown, Ellipsis, FileDown, FolderPlus, Pencil, Plus, Search, Trash, X } from 'lucide-react';
+import { ChevronDown, Ellipsis, FileDown, FolderPlus, PanelLeft, Pencil, Plus, Search, Trash, X } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import type { HistoryEntry } from '../../../shared/protocol';
 import { basename, tildePath } from '../../lib/format';
+import { NARROW, useWindowWidth } from '../../lib/media';
 import { SHORTCUTS } from '../../lib/shortcuts';
 import type { SessionView } from '../../state/events';
 import { useT } from '../../state/hooks';
@@ -19,7 +20,7 @@ import {
   startDraft,
   useStore,
 } from '../../state/store';
-import { askConfirm, openPalette, useUi } from '../../state/ui';
+import { askConfirm, openPalette, toggleSidebar, useUi } from '../../state/ui';
 import { IconButton } from '../common/IconButton';
 import { Logo } from '../common/Logo';
 import { MenuItem, Popover } from '../common/Popover';
@@ -291,11 +292,22 @@ export function Sidebar() {
   const current = useStore(activeWorkspace);
   // A new conversation that has not been sent yet: "new" is where you are.
   const drafting = useStore((state) => !state.active && !!state.draft);
+  const narrow = useWindowWidth() < NARROW;
+  const shown = useUi((state) => (narrow ? state.sidebarOver : state.sidebarOpen));
+  // Over the conversation it has done its job once something was picked.
+  const place = useStore((state) => state.active ?? state.draft?.workspace ?? '');
+  useEffect(() => useUi.setState({ sidebarOver: false }), [place, narrow]);
+  if (!shown) return null;
   return (
-    <aside className="flex w-64 shrink-0 flex-col border-r border-line bg-panel" data-testid="sidebar">
-      <div className="flex h-12 shrink-0 items-center gap-2 px-3">
+    <>
+    {narrow && <div className="fixed inset-0 z-40 bg-black/25" onMouseDown={toggleSidebar} data-testid="sidebar-backdrop" />}
+    <aside className={`flex w-64 shrink-0 flex-col border-r border-line bg-panel ${narrow ? 'fade-in fixed inset-y-0 left-0 z-50 shadow-card' : ''}`} data-testid="sidebar">
+      <div className="sidebar-head flex h-12 shrink-0 items-center gap-2 pr-2 pl-3">
         <Logo size={24} />
-        <span className="text-[14px] font-semibold tracking-tight">{t('app.name')}</span>
+        <span className="flex-1 text-[14px] font-semibold tracking-tight">{t('app.name')}</span>
+        <IconButton label={`${t('sidebar.hide')} (${SHORTCUTS.toggleSidebar})`} onClick={toggleSidebar} data-testid="sidebar-hide">
+          <PanelLeft size={15} />
+        </IconButton>
       </div>
       <nav className="space-y-px px-2 pb-1">
         <NavItem
@@ -318,5 +330,6 @@ export function Sidebar() {
       </div>
       <AccountMenu />
     </aside>
+    </>
   );
 }

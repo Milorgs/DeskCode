@@ -1,12 +1,13 @@
-import { Ellipsis, FileDiff, FileDown, FolderOpen, GitBranch, Info, Layers, Pencil, RotateCcw, SquareTerminal, Trash, Users, X, WifiOff } from 'lucide-react';
+import { Ellipsis, FileDiff, FileDown, FolderOpen, GitBranch, Info, Layers, PanelLeft, Pencil, RotateCcw, SquareTerminal, Trash, Users, X, WifiOff } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { basename, tildePath } from '../../lib/format';
+import { NARROW, useWindowWidth } from '../../lib/media';
 import { SHORTCUTS } from '../../lib/shortcuts';
 import { changedFiles } from '../../state/changes';
 import type { SessionView } from '../../state/events';
 import { useT } from '../../state/hooks';
 import { closeSession, compact, exportConversation, renameSession, useStore } from '../../state/store';
-import { askConfirm, openRewind, toggleDrawer, useUi, type DrawerTab } from '../../state/ui';
+import { askConfirm, openRewind, toggleDrawer, toggleSidebar, useUi, type DrawerTab } from '../../state/ui';
 import { IconButton } from '../common/IconButton';
 import { MenuItem, Popover } from '../common/Popover';
 import { Spinner } from '../common/Spinner';
@@ -27,6 +28,8 @@ export function SessionHeader({ view }: { view: SessionView | null; }) {
   const drawerOpen = useUi((state) => state.drawerOpen);
   const drawerTab = useUi((state) => state.drawerTab);
   const renaming = useUi((state) => state.renaming);
+  const narrow = useWindowWidth() < NARROW;
+  const sidebar = useUi((state) => !narrow && state.sidebarOpen);
   const items = view?.items;
   const members = view?.summary.members ?? [];
   const edited = useMemo(() => (items ? changedFiles(items).length : 0), [items]);
@@ -45,7 +48,12 @@ export function SessionHeader({ view }: { view: SessionView | null; }) {
   };
 
   return (
-    <header className={`flex h-12 shrink-0 items-center gap-3 border-b px-4 ${view ? 'border-line' : 'border-transparent'}`} data-testid="session-header">
+    <header className={`flex h-12 shrink-0 items-center gap-3 border-b px-4 ${view ? 'border-line' : 'border-transparent'}`} data-testid="session-header" data-first={!sidebar || undefined}>
+      {!sidebar && (
+        <IconButton label={`${t('sidebar.show')} (${SHORTCUTS.toggleSidebar})`} onClick={toggleSidebar} data-testid="sidebar-show" className="-ml-1.5">
+          <PanelLeft size={16} />
+        </IconButton>
+      )}
       <div className="min-w-0 flex-1">
         {editing && view ? (
           <input
@@ -85,7 +93,7 @@ export function SessionHeader({ view }: { view: SessionView | null; }) {
         </span>
       )}
       {workspace && (
-        <div className="flex min-w-0 items-center gap-3 text-xs text-muted">
+        <div className={`flex min-w-0 items-center gap-3 text-xs text-muted ${narrow ? 'hidden' : ''}`}>
           <span className="flex min-w-0 items-center gap-1" title={tildePath(workspace, home)}>
             <FolderOpen size={13} className="shrink-0" />
             <span className="truncate">{basename(workspace)}</span>
@@ -98,9 +106,10 @@ export function SessionHeader({ view }: { view: SessionView | null; }) {
           )}
         </div>
       )}
-      <div className="flex items-center gap-0.5">
+      <div className="flex shrink-0 items-center gap-0.5">
         <button
           type="button"
+          data-tour="members"
           title={`${t('drawer.members')} (${SHORTCUTS.members})`}
           aria-label={t('drawer.members')}
           aria-pressed={drawerOpen && drawerTab === 'members'}
@@ -111,16 +120,9 @@ export function SessionHeader({ view }: { view: SessionView | null; }) {
           }`}
         >
           {members.length > 0 ? (
-            <span className="flex items-center">
-              {[{ id: '', name: 'DeskCode' }, ...members.slice(0, 3)].map((member, index) => (
-                // An opaque rim, so overlapping avatars stay clean; DeskCode stays on top.
-                <span
-                  key={member.id || 'main'}
-                  className={`relative rounded-full bg-elevated p-px ${index > 0 ? '-ml-1.5' : ''}`}
-                  style={{ zIndex: 4 - index }}
-                >
-                  <MemberAvatar id={member.id || undefined} name={member.name} size={18} main={!member.id} />
-                </span>
+            <span className="flex items-center gap-[3px]">
+              {[{ id: '', name: 'DeskCode' }, ...members.slice(0, 3)].map((member) => (
+                <MemberAvatar key={member.id || 'main'} id={member.id || undefined} name={member.name} size={18} main={!member.id} />
               ))}
               {members.length > 3 && <span className="ml-1 text-[11px] text-muted">+{members.length - 3}</span>}
             </span>

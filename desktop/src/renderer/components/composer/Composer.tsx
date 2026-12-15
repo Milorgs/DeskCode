@@ -1,23 +1,29 @@
-import { ArrowUp, AtSign, FileText, Globe, GlobeLock, Slash, Square, X } from 'lucide-react';
+import { ArrowUp, AtSign, FileText, Globe, GlobeLock, MessagesSquare, Paperclip, Slash, Square, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
 import type { Mode, PromptAttachment } from '../../../shared/protocol';
+import { IMAGE_TYPES, insertWords, mentionOf } from '../../lib/attach';
 import { formatTokens } from '../../lib/format';
+import { SHORTCUTS } from '../../lib/shortcuts';
 import { useT } from '../../state/hooks';
 import {
   activeView,
+  activeWorkspace,
   cancel,
   compact,
   composerKey,
   ensureSession,
+  openTable,
   sendPrompt,
   setComposer,
   setMode,
+  startDiscussion,
   startDraft,
   toast,
   toggleNetwork,
   useStore,
 } from '../../state/store';
-import { openPalette, openRewind } from '../../state/ui';
+import { openPalette, openRewind, useUi } from '../../state/ui';
+import { TableBar } from '../discussion/TableBar';
 import { MemberAvatar } from '../members/MemberAvatar';
 import { MODE_CYCLE, ModeMenu } from './ModeMenu';
 import { ModelMenu } from './ModelMenu';
@@ -43,7 +49,6 @@ type MenuState = { kind: 'file' | 'command'; query: string; start: number } | nu
 /** Built-in commands the desktop app runs itself (serve lists them in /api/commands). */
 const BUILTINS = ['compact', 'rewind', 'model', 'plan', 'clear'];
 
-const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 const IMAGE_LIMIT = 5 * 1024 * 1024;
 let attachmentSeq = 0;
 
@@ -97,7 +102,10 @@ export function Composer({ hero = false }: { hero?: boolean }) {
   const [files, setFiles] = useState<string[]>([]);
   const [selected, setSelected] = useState(0);
   const [sending, setSending] = useState(false);
+  const [dropping, setDropping] = useState(false);
+  const table = useUi((state) => state.table);
   const input = useRef<HTMLTextAreaElement>(null);
+  const picker = useRef<HTMLInputElement>(null);
 
   const mode: Mode = view?.summary.mode ?? draft?.mode ?? 'ask';
   const noNet = view?.summary.no_net ?? draft?.noNet ?? false;
@@ -122,6 +130,7 @@ export function Composer({ hero = false }: { hero?: boolean }) {
     if (promoted) return;
     setImages([]);
     setMenu(null);
+    useUi.setState({ table: null });
   }, [key]);
 
   // @ completes workspace files, which needs a session.
@@ -252,6 +261,8 @@ export function Composer({ hero = false }: { hero?: boolean }) {
       runBuiltin(builtin[1]);
       return;
     }
+    // A discussion needs at least two who speak.
+    if (table && table.seats.filter((seat) => seat.on).length < 2) return;
     const attachments: PromptAttachment[] = images.map((image) => ({ type: 'image', data: image.data, name: image.name }));
     const sentKey = key;
     const sentImages = images;
@@ -259,14 +270,89 @@ export function Composer({ hero = false }: { hero?: boolean }) {
     setImages([]);
     setMenu(null);
     setSending(true);
-    const ok = await sendPrompt(value, attachments);
+    const ok = table ? await startDiscussion(value, attachments, table.seats, table.rounds) : await sendPrompt(value, attachments);
     setSending(false);
-    if (!ok) {
-      // Give the text back so nothing typed is lost.
-      if (!(useStore.getState().composer[sentKey] ?? '')) setComposer(sentKey, value);
-      setImages(sentImages);
+    if (ok) {
+      // What comes after the discussion goes to DeskCode again.
+      if (table) useUi.setState({ table: null });
+      return;
     }
+    // Give the text back so nothing typed is lost; the new conversation may
+    // have become a session meanwhile, with a composer of its own.
+    const state = useStore.getState();
+    const target = state.lastPromotion?.from === sentKey && composerKey(state) === state.lastPromotion.to ? state.lastPromotion.to : sentKey;
+    if (!(state.composer[target] ?? '')) setComposer(target, value);
+    setImages(sentImages);
   };
+
+  /** Images are attached; files of the workspace become @mentions at the caret. */
+  const attach = (list: readonly File[]) => {
+    const workspace = activeWorkspace(useStore.getState());
+    const mentions: string[] = [];
+    for (const file of list) {
+      if (IMAGE_TYPES.includes(file.type)) {
+        if (file.size > IMAGE_LIMIT) {
+          toast('error', t('composer.imageTooLarge'));
+          continue;
+        }
+        void readImage(file).then((image) =>
+          setImages((shown) => {
+            if (shown.length >= 8) {
+              toast('error', t('composer.attachmentLimit'));
+              return shown;
+            }
+            return [...shown, image];
+          }),
+        );
+        continue;
+      }
+      const mention = mentionOf(window.desk.pathOf(file), workspace);
+      if (mention) mentions.push(mention);
+      else toast('error', t('composer.fileOutside', { name: file.name }));
+    }
+    const element = input.current;
+    if (mentions.length === 0 || !element) return;
+    const typed = useStore.getState().composer[key] ?? '';
+    const next = insertWords(typed, Math.min(element.selectionStart ?? typed.length, typed.length), mentions.join(' '));
+    setComposer(key, next.text);
+    requestAnimationFrame(() => {
+      element.focus();
+      element.setSelectionRange(next.caret, next.caret);
+    });
+  };
+
+  // Files may be dropped anywhere on the window. The latest attach is kept in
+  // a ref, so the listeners are set once.
+  const attachLatest = useRef(attach);
+  attachLatest.current = attach;
+  useEffect(() => {
+    if (!enabled) return;
+    const carriesFiles = (event: DragEvent) => Array.from(event.dataTransfer?.types ?? []).includes('Files');
+    const over = (event: DragEvent) => {
+      if (!carriesFiles(event)) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+      setDropping(true);
+    };
+    const leave = (event: DragEvent) => {
+      // Left the window rather than moved on to another element.
+      if (event.relatedTarget === null) setDropping(false);
+    };
+    const drop = (event: DragEvent) => {
+      setDropping(false);
+      if (!carriesFiles(event)) return;
+      event.preventDefault();
+      attachLatest.current(Array.from(event.dataTransfer?.files ?? []).slice(0, 8));
+    };
+    window.addEventListener('dragover', over);
+    window.addEventListener('dragleave', leave);
+    window.addEventListener('drop', drop);
+    return () => {
+      window.removeEventListener('dragover', over);
+      window.removeEventListener('dragleave', leave);
+      window.removeEventListener('drop', drop);
+    };
+  }, [enabled]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     // Keys that confirm an input method's candidate belong to the IME.
@@ -313,25 +399,7 @@ export function Composer({ hero = false }: { hero?: boolean }) {
       .filter((file): file is File => !!file);
     if (pasted.length === 0) return;
     event.preventDefault();
-    for (const file of pasted) {
-      if (!IMAGE_TYPES.includes(file.type)) {
-        toast('error', t('composer.imageType'));
-        continue;
-      }
-      if (file.size > IMAGE_LIMIT) {
-        toast('error', t('composer.imageTooLarge'));
-        continue;
-      }
-      void readImage(file).then((image) =>
-        setImages((list) => {
-          if (list.length >= 8) {
-            toast('error', t('composer.attachmentLimit'));
-            return list;
-          }
-          return [...list, image];
-        }),
-      );
-    }
+    attach(pasted);
   };
 
   const usage = view?.summary.usage;
@@ -341,7 +409,19 @@ export function Composer({ hero = false }: { hero?: boolean }) {
     <div className={`shrink-0 px-6 ${hero ? '' : 'pb-4'}`} data-testid="composer" data-hero={hero || undefined}>
       <div className="mx-auto w-full max-w-3xl">
         {view && <PlanBar entries={view.plan} />}
-        <div className="relative rounded-2xl border border-line-strong bg-elevated shadow-card focus-within:border-accent/60">
+        <div
+          className={`@container relative rounded-2xl border bg-elevated shadow-card ${dropping || table ? 'border-accent/60' : 'border-line-strong focus-within:border-accent/60'}`}
+          data-tour="composer"
+        >
+          {dropping && (
+            <div
+              className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-2xl border-2 border-dashed border-accent bg-elevated/90 text-[13.5px] font-medium text-accent"
+              data-testid="drop-hint"
+            >
+              {t('composer.dropHere')}
+            </div>
+          )}
+          {table && <TableBar seats={table.seats} rounds={table.rounds} />}
           {menu && (menu.kind === 'command' || suggestions.length > 0 || !!view) && (
             <div
               className={`absolute right-0 left-0 z-30 max-h-72 overflow-y-auto rounded-xl border border-line bg-elevated p-1 shadow-card ${hero ? 'top-full mt-2' : 'bottom-full mb-2'}`}
@@ -391,7 +471,7 @@ export function Composer({ hero = false }: { hero?: boolean }) {
                     type="button"
                     aria-label={t('composer.removeAttachment')}
                     onClick={() => setImages((list) => list.filter((item) => item.id !== image.id))}
-                    className="absolute top-0.5 right-0.5 hidden rounded-full bg-black/60 p-0.5 text-white group-hover/img:block"
+                    className="absolute top-0.5 right-0.5 rounded-full bg-black/55 p-0.5 text-white hover:bg-black/80"
                   >
                     <X size={11} />
                   </button>
@@ -406,7 +486,7 @@ export function Composer({ hero = false }: { hero?: boolean }) {
             value={text}
             disabled={!enabled}
             spellCheck={false}
-            placeholder={running ? t('composer.placeholderRunning') : t('composer.placeholder')}
+            placeholder={table ? t('discussion.placeholder') : running ? t('composer.placeholderRunning') : t('composer.placeholder')}
             onChange={(event) => update(event.target.value, event.target.selectionStart)}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
@@ -422,7 +502,7 @@ export function Composer({ hero = false }: { hero?: boolean }) {
               data-testid="net-toggle"
               title={noNet ? `${t('composer.noNet')} · ${t('composer.noNetHint')}` : t('composer.net')}
               onClick={() => void toggleNetwork()}
-              className={`inline-flex h-7 w-7 items-center justify-center rounded-full ${noNet ? 'bg-warning-soft text-warning' : 'text-muted hover:bg-hover hover:text-fg'}`}
+              className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${noNet ? 'bg-warning-soft text-warning' : 'text-muted hover:bg-hover hover:text-fg'}`}
             >
               {noNet ? <GlobeLock size={14} /> : <Globe size={14} />}
             </button>
@@ -442,11 +522,48 @@ export function Composer({ hero = false }: { hero?: boolean }) {
                   element.setSelectionRange(caret + prefix.length, caret + prefix.length);
                 });
               }}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-full text-muted hover:bg-hover hover:text-fg"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted hover:bg-hover hover:text-fg @max-md:hidden"
             >
               <AtSign size={14} />
             </button>
-            <div className="ml-auto flex items-center gap-2">
+            <button
+              type="button"
+              title={t('composer.attach')}
+              aria-label={t('composer.attach')}
+              data-testid="attach"
+              disabled={!enabled}
+              onClick={() => picker.current?.click()}
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted hover:bg-hover hover:text-fg disabled:opacity-50"
+            >
+              <Paperclip size={14} />
+            </button>
+            <input
+              ref={picker}
+              type="file"
+              multiple
+              hidden
+              data-testid="attach-input"
+              onChange={(event) => {
+                attach(Array.from(event.target.files ?? []).slice(0, 8));
+                event.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              title={`${t('discussion.hint')} (${SHORTCUTS.discuss})`}
+              aria-pressed={!!table}
+              data-testid="discuss"
+              data-tour="discuss"
+              disabled={!enabled}
+              onClick={() => openTable(true)}
+              className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[12.5px] font-medium whitespace-nowrap disabled:opacity-50 ${
+                table ? 'bg-accent text-accent-fg' : 'bg-accent-soft text-accent hover:brightness-97'
+              }`}
+            >
+              <MessagesSquare size={13} />
+              <span className="@max-md:hidden">{t('discussion.button')}</span>
+            </button>
+            <div className="ml-auto flex shrink-0 items-center gap-2">
               {view && (
                 <span
                   className="flex items-center gap-1.5 text-xs text-faint"
@@ -461,7 +578,7 @@ export function Composer({ hero = false }: { hero?: boolean }) {
                   }
                 >
                   {percent >= 0 && <ContextRing percent={percent} />}
-                  {percent >= 0 ? `${percent}%` : ''}
+                  <span className="@max-md:hidden">{percent >= 0 ? `${percent}%` : ''}</span>
                 </span>
               )}
               {running && (
@@ -482,7 +599,7 @@ export function Composer({ hero = false }: { hero?: boolean }) {
                   data-testid="send"
                   title={t('composer.send')}
                   aria-label={t('composer.send')}
-                  disabled={!enabled || sending || (!text.trim() && images.length === 0)}
+                  disabled={!enabled || sending || (!text.trim() && images.length === 0) || (!!table && table.seats.filter((seat) => seat.on).length < 2)}
                   onClick={() => void submit()}
                   className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-accent text-accent-fg hover:opacity-90 disabled:bg-subtle disabled:text-faint"
                 >

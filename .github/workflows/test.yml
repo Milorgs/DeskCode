@@ -111,7 +111,12 @@ jobs:
         working-directory: desktop
         run: |
           (cd dist && ./DeskCode-Desktop-*.AppImage --appimage-extract > /dev/null)
-          DESK_E2E_APP="$PWD/dist/squashfs-root/deskcode-desktop" npm run e2e
+          DESK_E2E_APP="$PWD/dist/squashfs-root/deskcode-desktop" DESK_E2E_SHOTS="$RUNNER_TEMP/shots" npm run e2e
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens-linux
+          path: ${{ runner.temp }}/shots
       - uses: actions/upload-artifact@v4
         with:
           name: deskcode-desktop-linux-x64
@@ -119,6 +124,139 @@ jobs:
           path: |
             desktop/dist/DeskCode-Desktop-*.AppImage
             desktop/dist/SHA256SUMS-desktop.txt
+
+  # The same app for macOS and Windows, with the engines built below: unit
+  # tests, the package, then a short walk through the packaged app itself.
+  desktop-macos:
+    needs: macos
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            unpacked: mac-arm64
+          - runner: macos-15-intel
+            arch: x64
+            unpacked: mac
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: desk-agent-macos-universal
+          path: ${{ runner.temp }}/engine
+      - name: Types, unit tests and build
+        working-directory: desktop
+        run: |
+          npm ci --ignore-scripts
+          # The package lists it without the right to run.
+          chmod +x node_modules/node-pty/prebuilds/darwin-*/spawn-helper
+          npm run typecheck
+          npm test
+          npm run build
+      - name: Package
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          tar -xzf "$RUNNER_TEMP/engine/desk-agent-macos-universal.tar.gz" -C "$RUNNER_TEMP/engine"
+          mkdir -p engine
+          install -m 755 "$RUNNER_TEMP/engine/desk-agent-macos-universal/desk" engine/desk
+          engine/desk --version
+          npx --yes electron-builder@26 --mac dmg zip --${{ matrix.arch }} --publish never
+          codesign --verify --deep --strict --verbose=2 "dist/${{ matrix.unpacked }}/DeskCode Desktop.app"
+          (cd dist && shasum -a 256 DeskCode-Desktop-*.dmg DeskCode-Desktop-*.zip > SHA256SUMS-desktop-mac-${{ matrix.arch }}.txt)
+      - name: Walk through the packaged app
+        working-directory: desktop
+        env:
+          DESK_E2E_SHOTS: ${{ runner.temp }}/shots
+        run: |
+          export DESK_E2E_APP="$PWD/dist/${{ matrix.unpacked }}/DeskCode Desktop.app/Contents/MacOS/deskcode-desktop"
+          npx playwright test -c playwright.smoke.config.ts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deskcode-desktop-macos-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            desktop/dist/DeskCode-Desktop-*.dmg
+            desktop/dist/DeskCode-Desktop-*.zip
+            desktop/dist/SHA256SUMS-desktop-mac-*.txt
+
+  desktop-windows:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: desk-agent-windows-x64
+          path: ${{ runner.temp }}/engine
+      - name: Types, unit tests and build
+        working-directory: desktop
+        shell: bash
+        run: |
+          npm ci --ignore-scripts
+          npm run typecheck
+          npm test
+          npm run build
+      - name: Package
+        working-directory: desktop
+        shell: bash
+        run: |
+          mkdir -p engine
+          unzip -o -q "$(cygpath -u "$RUNNER_TEMP")/engine/desk-agent-windows-x64.zip" -d "$(cygpath -u "$RUNNER_TEMP")/engine/desk"
+          cp "$(cygpath -u "$RUNNER_TEMP")/engine/desk/desk.exe" engine/desk.exe
+          engine/desk.exe --version
+          npx --yes electron-builder@26 --win nsis zip --x64 --publish never
+          (cd dist && sha256sum DeskCode-Desktop-*.exe DeskCode-Desktop-*.zip > SHA256SUMS-desktop-win.txt && cat SHA256SUMS-desktop-win.txt)
+      - name: Walk through the packaged app
+        working-directory: desktop
+        shell: bash
+        env:
+          DESK_E2E_SHOTS: ${{ runner.temp }}\shots
+        run: |
+          export DESK_E2E_APP="$(cygpath -w "$PWD/dist/win-unpacked/deskcode-desktop.exe")"
+          npx playwright test -c playwright.smoke.config.ts
+      - name: Install with the setup program
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist/DeskCode-Desktop-*-setup.exe
+          $target = "$env:RUNNER_TEMP\deskcode-install"
+          Start-Process -Wait -FilePath $setup.FullName -ArgumentList '/S', "/D=$target"
+          if (-not (Test-Path "$target\deskcode-desktop.exe")) { throw 'The setup program installed nothing' }
+          & "$target\resources\bin\desk.exe" --version
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens-windows
+          path: ${{ runner.temp }}/shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deskcode-desktop-windows-x64
+          if-no-files-found: error
+          path: |
+            desktop/dist/DeskCode-Desktop-*.exe
+            desktop/dist/DeskCode-Desktop-*.zip
+            desktop/dist/SHA256SUMS-desktop-win.txt
 
   linux-arm64:
     runs-on: ubuntu-24.04-arm
@@ -370,7 +508,7 @@ jobs:
             dist/SHA256SUMS-macos.txt
 
   release:
-    needs: [test, linux-arm64, windows, windows-arm64, macos]
+    needs: [test, linux-arm64, windows, windows-arm64, macos, desktop, desktop-macos, desktop-windows]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -382,14 +520,19 @@ jobs:
           pattern: desk-agent-*
           merge-multiple: true
           path: dist
-      - name: Publish 5-platform packages, VS Code extension, and package manifests
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: deskcode-desktop-*
+          merge-multiple: true
+          path: dist
+      - name: Publish the command line, the desktop app, the VS Code extension and package manifests
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           DESK_VERSION: ${{ needs.windows.outputs.version }}
         run: |
           tag="v$DESK_VERSION"
-          cat dist/SHA256SUMS-linux.txt dist/SHA256SUMS-linux-arm64.txt dist/SHA256SUMS-windows.txt dist/SHA256SUMS-windows-arm64.txt dist/SHA256SUMS-macos.txt > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS-linux.txt dist/SHA256SUMS-linux-arm64.txt dist/SHA256SUMS-windows.txt dist/SHA256SUMS-windows-arm64.txt dist/SHA256SUMS-macos.txt dist/SHA256SUMS-desktop*.txt > dist/SHA256SUMS.txt
           (cd dist && sha256sum -c SHA256SUMS.txt)
           cp -r packaging "$RUNNER_TEMP/packaging"
           PYTHONDONTWRITEBYTECODE=1 python3 -B packaging/update_checksums.py "$DESK_VERSION" dist/SHA256SUMS.txt --packaging-dir "$RUNNER_TEMP/packaging"
@@ -404,6 +547,10 @@ jobs:
               dist/desk-agent-linux-x64.tar.gz \
               dist/desk-agent-linux-arm64.tar.gz \
               dist/desk-agent-macos-universal.tar.gz \
+              dist/DeskCode-Desktop-*.AppImage \
+              dist/DeskCode-Desktop-*.dmg \
+              dist/DeskCode-Desktop-*.exe \
+              dist/DeskCode-Desktop-*.zip \
               "dist/deskcode-vscode-${DESK_VERSION}.vsix" \
               dist/deskcode.json \
               dist/deskcode.rb \

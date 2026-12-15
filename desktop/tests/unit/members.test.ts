@@ -170,8 +170,8 @@ describe('member names and looks', () => {
   });
 
   it('gives each member a stable colour and initial', () => {
-    expect(memberHue('m1')).toBe(memberHue('m1'));
-    expect(new Set(['m1', 'm2', 'm3', 'm4', 'm5', 'm6'].map(memberHue)).size).toBeGreaterThan(1);
+    expect(memberHue('评审')).toBe(memberHue('评审'));
+    for (const roles of [['架构师', '评审', '测试', '产品'], ['Architect', 'Reviewer', 'Tester', 'Product']]) expect(new Set(roles.map(memberHue)).size).toBe(4);
     expect(initial('reviewer')).toBe('R');
     expect(initial('测试')).toBe('测');
     expect(initial('😀ok')).toBe('😀');

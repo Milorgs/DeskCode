@@ -4,9 +4,11 @@ import { useShallow } from 'zustand/react/shallow';
 import { basename, tildePath } from '../../lib/format';
 import { aroundMark, dayPart, MARK } from '../../lib/greeting';
 import { useT } from '../../state/hooks';
-import { addWorkspace, composerKey, focusComposer, knownWorkspaces, setComposer, startDraft, useStore } from '../../state/store';
+import { addWorkspace, composerKey, focusComposer, knownWorkspaces, moveDraft, setComposer, useStore } from '../../state/store';
+import { useUi } from '../../state/ui';
 import { Logo } from '../common/Logo';
 import { MenuItem, Popover } from '../common/Popover';
+import { MemberAvatar } from '../members/MemberAvatar';
 
 /** The local hour, kept current while the screen stays open. */
 function useHour(): number {
@@ -39,7 +41,7 @@ function WorkspacePicker({ workspace }: { workspace: string }) {
   const [open, setOpen] = useState(false);
   const pick = (dir: string) => {
     setOpen(false);
-    if (dir !== workspace) startDraft(dir);
+    moveDraft(dir);
     focusComposer();
   };
   return (
@@ -102,6 +104,7 @@ export function StartHero({ workspace }: { workspace: string }) {
   );
 }
 
+const NOBODY: never[] = [];
 const SUGGESTIONS: { id: 'explain' | 'bugs' | 'tests' | 'review'; icon: ReactNode }[] = [
   { id: 'explain', icon: <BookOpen size={14} /> },
   { id: 'bugs', icon: <Bug size={14} /> },
@@ -116,9 +119,22 @@ const SUGGESTIONS: { id: 'explain' | 'bugs' | 'tests' | 'review'; icon: ReactNod
 export function StartSuggestions() {
   const t = useT();
   const empty = useStore((state) => !(state.composer[composerKey(state)] ?? '').trim());
+  const discussing = useUi((state) => !!state.table);
+  const joining = useStore((state) => state.draft?.members ?? NOBODY);
   return (
     <div className="flex flex-[1.4_1_0%] flex-col items-center px-6 pt-4">
-      <div className={`flex max-w-3xl flex-wrap justify-center gap-2 ${empty ? '' : 'invisible'}`} data-testid="start-suggestions">
+      {joining.length > 0 && !discussing && (
+        <div className="mb-3 flex flex-wrap items-center justify-center gap-2 text-xs text-muted" data-testid="start-team">
+          {joining.map((member) => (
+            <span key={member.name} className="inline-flex items-center gap-1.5">
+              <MemberAvatar id={`new:${member.name}`} name={member.name} size={18} />
+              {member.name}
+            </span>
+          ))}
+          <span className="text-faint">{t('members.auto')}</span>
+        </div>
+      )}
+      <div className={`flex max-w-3xl flex-wrap justify-center gap-2 ${empty && !discussing ? '' : 'invisible'}`} data-testid="start-suggestions">
         {SUGGESTIONS.map(({ id, icon }) => (
           <button
             key={id}

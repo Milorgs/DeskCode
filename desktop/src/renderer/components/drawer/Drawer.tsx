@@ -1,9 +1,10 @@
 import { FileDiff, Info, SquareTerminal, Users, X } from 'lucide-react';
 import { lazy, Suspense, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { CONVERSATION, NARROW, SIDEBAR, useWindowWidth } from '../../lib/media';
 import { SHORTCUTS } from '../../lib/shortcuts';
 import type { SessionView } from '../../state/events';
 import { useT } from '../../state/hooks';
-import { closeDrawer, DRAWER_DEFAULT, openDrawer, setDrawerWidth, useUi, type DrawerTab } from '../../state/ui';
+import { closeDrawer, DRAWER_DEFAULT, DRAWER_MIN, openDrawer, setDrawerWidth, useUi, type DrawerTab } from '../../state/ui';
 import { IconButton } from '../common/IconButton';
 import { ChangesPanel } from './ChangesPanel';
 import { InspectorPanel } from './InspectorPanel';
@@ -25,8 +26,13 @@ export function Drawer({ view, workspace }: { view: SessionView | null; workspac
   const open = useUi((state) => state.drawerOpen);
   const tab = useUi((state) => state.drawerTab);
   const width = useUi((state) => state.drawerWidth);
+  const sidebar = useUi((state) => state.sidebarOpen);
+  const available = useWindowWidth();
   const [dragging, setDragging] = useState(false);
   if (!open) return null;
+  const room = available - (sidebar && available >= NARROW ? SIDEBAR : 0);
+  // Not enough room for both: it lies over the conversation, which stays as wide as it was.
+  const over = room - DRAWER_MIN < CONVERSATION;
 
   const startDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -45,10 +51,10 @@ export function Drawer({ view, workspace }: { view: SessionView | null; workspac
 
   return (
     <aside
-      className={`relative flex shrink-0 flex-col border-l border-line bg-panel ${dragging ? 'select-none' : ''}`}
-      // The conversation keeps at least about 600 px when the window narrows.
-      style={{ width, maxWidth: 'max(320px, calc(100vw - 600px))' }}
+      className={`flex flex-col border-l border-line bg-panel ${over ? 'fade-in absolute inset-y-0 right-0 z-30 shadow-card' : 'relative shrink-0'} ${dragging ? 'select-none' : ''}`}
+      style={{ width: over ? Math.min(width, available - 56) : Math.min(width, room - CONVERSATION) }}
       data-testid="drawer"
+      data-over={over || undefined}
       data-tab={tab}
     >
       <div
@@ -68,7 +74,7 @@ export function Drawer({ view, workspace }: { view: SessionView | null; workspac
             data-testid={`drawer-tab-${id}`}
             title={`${t(`drawer.${id}`)} (${shortcut})`}
             onClick={() => openDrawer(id)}
-            className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] ${
+            className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] whitespace-nowrap ${
               tab === id ? 'bg-subtle font-medium text-fg' : 'text-muted hover:bg-hover hover:text-fg'
             }`}
           >

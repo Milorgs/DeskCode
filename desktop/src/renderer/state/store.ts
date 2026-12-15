@@ -1,13 +1,14 @@
 // Application state. Server data comes in through window.desk (events in
 // batches, plus REST calls); views read it with useStore selectors.
 import { create } from 'zustand';
-import type { ApiResult, DaemonStatus, GuiSettings, PlatformInfo, SettingsPatch } from '../../shared/ipc';
+import type { ApiResult, DaemonStatus, GuiSettings, PlatformInfo, SavedMember, SettingsPatch } from '../../shared/ipc';
 import type {
   CommandsResponse,
   HistoryEntry,
   MemberInput,
   Mode,
   PromptAttachment,
+  PromptOptions,
   Provider,
   ProviderInput,
   ProviderPreset,
@@ -20,17 +21,21 @@ import type {
 } from '../../shared/protocol';
 import { resolveLang, translate, type Lang, type MessageKey } from '../i18n';
 import { attentive, watchAttention } from '../lib/attention';
+import { loadDrafts, saveDrafts } from '../lib/drafts';
 import { conversationMarkdown } from '../lib/export';
 import { noticeFor, type Notice } from '../lib/notify';
 import { quoteText, withQuote } from '../lib/quote';
+import { isNew, proposeSeats, type Seat } from '../lib/seats';
 import { applyEvents, emptySummary, emptyView, fromSnapshot, type SessionView, type TimelineItem } from './events';
-import { askConfirm } from './ui';
+import { askConfirm, useUi } from './ui';
 
 export interface Draft {
   workspace: string;
   mode: Mode;
   noNet: boolean;
   profile: string;
+  /** Who joins once the conversation starts. */
+  members: SavedMember[];
 }
 
 export interface Toast {
@@ -64,7 +69,12 @@ export interface State {
   busy: Record<string, string>;
   /** The draft that last became a session, so the composer keeps its state. */
   lastPromotion: { from: string; to: string } | null;
+  /** A newer copy of the app is installed; a restart switches to it. */
+  updateReady: boolean;
 }
+
+/** Unsent text by what outlives a restart (lib/drafts.ts). */
+const kept = typeof localStorage === 'undefined' ? {} : loadDrafts();
 
 export const useStore = create<State>(() => ({
   daemon: { state: 'idle', mode: 'managed' },
@@ -81,13 +91,14 @@ export const useStore = create<State>(() => ({
   presets: null,
   commands: null,
   streams: {},
-  composer: {},
+  composer: Object.fromEntries(Object.entries(kept).filter(([key]) => key.startsWith('draft:'))),
   modeBeforePlan: {},
   toasts: [],
   settingsOpen: false,
   settingsTab: 'general',
   busy: {},
   lastPromotion: null,
+  updateReady: false,
 }));
 
 const set = useStore.setState;
@@ -134,6 +145,35 @@ export function activeWorkspace(state: State): string {
   return view?.summary.workspace || state.draft?.workspace || '';
 }
 
+// ---- unsent text ----
+
+let keeping: ReturnType<typeof setTimeout> | undefined;
+
+function keepDrafts(): void {
+  clearTimeout(keeping);
+  keeping = undefined;
+  const state = get();
+  for (const [key, text] of Object.entries(state.composer)) {
+    const conversation = state.sessions[key]?.summary.conversation_id;
+    const lasting = key.startsWith('draft:') ? key : conversation ? `conv:${conversation}` : '';
+    if (!lasting) continue;
+    // Deleted first, so the latest text is also the last one listed.
+    delete kept[lasting];
+    if (text.trim()) kept[lasting] = text;
+  }
+  saveDrafts(kept);
+}
+
+useStore.subscribe((state, previous) => {
+  if (state.composer !== previous.composer) keeping ??= setTimeout(keepDrafts, 400);
+});
+
+/** Text typed for a conversation the last time it was open. */
+function restoreDraft(id: string, conversation: string): void {
+  const text = kept[`conv:${conversation}`];
+  if (text && get().composer[id] === undefined) setComposer(id, text);
+}
+
 // ---- startup and refresh ----
 
 let started = false;
@@ -161,6 +201,17 @@ export async function init(): Promise<void> {
   desk.onWindowShown((shown) => {
     if (shown) void refreshHistory();
   });
+  desk.onUpdateReady(() => set({ updateReady: true }));
+  desk.onMenu((command) => {
+    if (command === 'quit') quitApp();
+    else if (command === 'settings') openSettings();
+    else {
+      const workspace = activeWorkspace(get()) || get().settings?.lastWorkspace || '';
+      if (workspace) startDraft(workspace);
+      focusComposer();
+    }
+  });
+  window.addEventListener('pagehide', keepDrafts);
   desk.onEvents(ingest);
   // A notification clicked: back to its session.
   desk.onFocusSession((id) => {
@@ -213,6 +264,7 @@ async function doRefresh(): Promise<void> {
       const active = state.active && live.has(state.active) ? state.active : null;
       return { sessions, order, active };
     });
+    for (const summary of list.data.sessions) restoreDraft(summary.id, summary.conversation_id);
     // Fresh streams start with a snapshot of each session; sessions already
     // streaming keep their stream (and what it showed, such as diffs).
     const streams = get().streams;
@@ -348,14 +400,78 @@ export function startDraft(workspace: string): void {
       mode: state.draft?.workspace === workspace ? state.draft.mode : 'ask',
       noNet: false,
       profile: state.providers?.active ?? '',
+      members: (state.settings?.savedMembers ?? []).filter((member) => member.auto),
     },
   });
   if (workspace && state.settings?.lastWorkspace !== workspace) void updateSettings({ lastWorkspace: workspace });
 }
 
+/** The new conversation in another workspace: what was typed and chosen for it comes along. */
+export function moveDraft(workspace: string): void {
+  const { draft } = get();
+  if (!draft || draft.workspace === workspace) return;
+  const from = `draft:${draft.workspace}`;
+  const to = `draft:${workspace}`;
+  set((state) => {
+    const composer = { ...state.composer };
+    const typed = composer[from] ?? '';
+    if (typed.trim()) {
+      composer[to] = typed;
+      composer[from] = '';
+    }
+    return { draft: { ...draft, workspace }, composer, lastPromotion: { from, to } };
+  });
+  void updateSettings({ lastWorkspace: workspace });
+}
+
+/** When each session was last looked at, to know which to close first. */
+const viewedAt = new Map<string, number>();
+
 export function selectSession(id: string): void {
+  viewedAt.set(id, Date.now());
   set({ active: id, draft: null });
   void loadCommands();
+}
+
+/** Open conversations kept at once; serve refuses more than 32. */
+const OPEN_LIMIT = 12;
+
+/**
+ * Closes the conversations nobody has looked at for longest, when many are
+ * open: the app may run for weeks in the background. They stay in the
+ * history, with their unsent text, and open again from there. Running ones,
+ * and ones waiting for an answer, are never closed.
+ */
+async function makeRoom(): Promise<void> {
+  const state = get();
+  const closable = state.order
+    .filter((id) => {
+      const view = state.sessions[id];
+      return !!view && id !== state.active && view.running.length === 0 && !view.summary.running && view.queue.length === 0 && !view.approval;
+    })
+    .sort((a, b) => (viewedAt.get(a) ?? 0) - (viewedAt.get(b) ?? 0));
+  const extra = state.order.length - OPEN_LIMIT + 1;
+  if (extra <= 0) return;
+  keepDrafts();
+  for (const id of closable.slice(0, extra)) {
+    const workspace = state.sessions[id].summary.workspace;
+    const result = await window.desk.closeSession(id, false);
+    if (!result.ok) continue;
+    await window.desk.unsubscribe(id);
+    dropSession(id);
+    scheduleHistory(workspace);
+  }
+}
+
+function dropSession(id: string): void {
+  viewedAt.delete(id);
+  set((state) => {
+    const sessions = { ...state.sessions };
+    delete sessions[id];
+    const composer = { ...state.composer };
+    delete composer[id];
+    return { sessions, composer, order: state.order.filter((item) => item !== id), active: state.active === id ? null : state.active };
+  });
 }
 
 export async function addWorkspace(): Promise<void> {
@@ -377,6 +493,8 @@ function addSnapshot(snapshot: SessionSnapshot): void {
     sessions: { ...state.sessions, [snapshot.id]: view },
     order: state.order.includes(snapshot.id) ? state.order : [...state.order, snapshot.id],
   }));
+  viewedAt.set(snapshot.id, Date.now());
+  restoreDraft(snapshot.id, snapshot.conversation_id);
 }
 
 let promoting: Promise<string | null> | null = null;
@@ -393,6 +511,7 @@ export function ensureSession(): Promise<string | null> {
 }
 
 async function createFromDraft(draft: Draft): Promise<string | null> {
+  await makeRoom();
   const result = await window.desk.createSession({
     cwd: draft.workspace,
     mode: draft.mode,
@@ -410,6 +529,11 @@ async function createFromDraft(draft: Draft): Promise<string | null> {
     delete composer[from];
     return { active: snapshot.id, draft: null, composer, lastPromotion: { from, to: snapshot.id } };
   });
+  for (const { auto: _auto, ...member } of draft.members) {
+    const added = await window.desk.addMember(snapshot.id, member);
+    if (added.ok) joinMember(snapshot.id, added.data.member);
+    else toast('error', `${member.name}：${errorText(added)}`);
+  }
   void loadCommands();
   return snapshot.id;
 }
@@ -419,6 +543,7 @@ export async function resumeConversation(entry: HistoryEntry): Promise<void> {
     selectSession(entry.session_id);
     return;
   }
+  await makeRoom();
   const result = await window.desk.createSession({ resume: entry.id });
   if (!result.ok && result.sessionId) {
     await refresh();
@@ -432,11 +557,101 @@ export async function resumeConversation(entry: HistoryEntry): Promise<void> {
   scheduleHistory(result.data.session.workspace);
 }
 
-export async function sendPrompt(text: string, attachments: PromptAttachment[], mode?: Mode): Promise<boolean> {
+export async function sendPrompt(text: string, attachments: PromptAttachment[], options?: PromptOptions): Promise<boolean> {
   const id = await ensureSession();
   if (!id) return false;
-  const result = await window.desk.sendPrompt(id, text, attachments, mode);
+  const result = await window.desk.sendPrompt(id, text, attachments, options);
   return report(result);
+}
+
+/** The composer's next message opens a discussion; a second call goes back to DeskCode alone. */
+export function openTable(toggle = false): void {
+  const state = get();
+  if (useUi.getState().table) {
+    if (toggle) useUi.setState({ table: null });
+    focusComposer();
+    return;
+  }
+  const view = activeView(state);
+  if (!view && !state.draft) return;
+  const profile = view?.summary.profile || state.draft?.profile || state.providers?.active || '';
+  const seats = proposeSeats(view?.summary.members ?? [], state.settings?.savedMembers ?? [], state.providers?.providers ?? [], profile, t);
+  useUi.setState({ table: { seats, rounds: 2 } });
+  focusComposer();
+}
+
+/** Puts a question to everyone at the table; those not invited yet join the conversation first, quietly. */
+export async function startDiscussion(text: string, attachments: PromptAttachment[], seats: Seat[], rounds: number): Promise<boolean> {
+  const id = await ensureSession();
+  if (!id) return false;
+  const members: string[] = [];
+  for (const seat of seats) {
+    if (!seat.on) continue;
+    const known = isNew(seat) ? get().sessions[id]?.summary.members?.find((member) => member.name.toLowerCase() === seat.name.toLowerCase())?.id : seat.id;
+    if (known) {
+      members.push(known);
+      continue;
+    }
+    const added = await window.desk.addMember(id, { name: seat.name, profile: seat.profile, persona: seat.persona, permission: seat.permission, join: false });
+    if (!report(added)) return false;
+    joinMember(id, added.data.member);
+    members.push(added.data.member.id);
+  }
+  return sendPrompt(text, attachments, { discuss: { rounds, members } });
+}
+
+/** DeskCode starts on what the discussion concluded. */
+export async function followConclusion(): Promise<void> {
+  await sendPrompt(t('discussion.goPrompt'), []);
+}
+
+/**
+ * Has changes reviewed: those of a turn, of the whole conversation
+ * ("session") or everything uncommitted ("git"). By a member, or by a new
+ * reviewer with the given model, who can stay on for every later change.
+ */
+export async function requestReview(scope: string, by: { member: string } | { profile: string; always: boolean }): Promise<boolean> {
+  const id = await ensureSession();
+  if (!id) return false;
+  const members = get().sessions[id]?.summary.members ?? [];
+  let name: string;
+  if ('member' in by) {
+    const member = members.find((item) => item.id === by.member);
+    if (!member) return false;
+    name = member.name;
+  } else {
+    name = t('members.role.reviewer');
+    // Someone called that is here already: it reviews, with the model asked for.
+    const here = members.find((item) => item.name.toLowerCase() === name.toLowerCase());
+    if (here) {
+      const failure = await updateMember(here.id, { profile: by.profile, review: true, join: by.always || here.join });
+      if (failure) {
+        toast('error', failure);
+        return false;
+      }
+      return sendPrompt(`@${here.name} ${t(reviewAsk(scope))}`, [], { review: scope });
+    }
+    const added = await window.desk.addMember(id, {
+      name,
+      profile: by.profile,
+      persona: t('members.role.reviewer.persona'),
+      permission: 'read',
+      join: by.always,
+      review: true,
+    });
+    if (!report(added)) return false;
+    joinMember(id, added.data.member);
+  }
+  return sendPrompt(`@${name} ${t(reviewAsk(scope))}`, [], { review: scope });
+}
+
+function reviewAsk(scope: string): MessageKey {
+  return scope === 'git' ? 'review.askGit' : scope === 'session' ? 'review.askSession' : 'review.askTurn';
+}
+
+/** DeskCode makes the changes a review asked for. */
+export async function applyReview(name: string): Promise<void> {
+  await sendPrompt(t('review.applyPrompt', { name }), []);
 }
 
 function patchSummary(id: string, patch: Partial<SessionSummary>): void {
@@ -459,9 +674,22 @@ export async function addMember(input: MemberInput): Promise<string | null> {
   if (!id) return t('members.noSession');
   const result = await window.desk.addMember(id, input);
   if (!result.ok) return errorText(result);
-  const member = result.data.member;
-  patchMembers(id, (members) => (members.some((item) => item.id === member.id) ? members : [...members, member]));
+  joinMember(id, result.data.member);
   return null;
+}
+
+function joinMember(id: string, member: SessionMember): void {
+  patchMembers(id, (members) => (members.some((item) => item.id === member.id) ? members : [...members, member]));
+}
+
+/** Keeps a member for later conversations, or updates the one kept under its name. */
+export async function saveMember(member: SavedMember): Promise<void> {
+  const others = (get().settings?.savedMembers ?? []).filter((item) => item.name !== member.name);
+  await updateSettings({ savedMembers: [...others, member] });
+}
+
+export async function forgetMember(name: string): Promise<void> {
+  await updateSettings({ savedMembers: (get().settings?.savedMembers ?? []).filter((item) => item.name !== name) });
 }
 
 /** Changes a member of the active session. Returns what went wrong, or null. */
@@ -597,7 +825,7 @@ export async function approvePlan(): Promise<void> {
   if (!view) return;
   const mode = state.modeBeforePlan[view.id] ?? 'ask';
   patchSummary(view.id, { mode });
-  await sendPrompt(t('thread.planApprovedPrompt'), [], mode);
+  await sendPrompt(t('thread.planApprovedPrompt'), [], { mode });
 }
 
 export async function renameSession(id: string, title: string): Promise<void> {
@@ -612,13 +840,9 @@ export async function closeSession(id: string, forget: boolean): Promise<void> {
   const result = await window.desk.closeSession(id, forget);
   if (!report(result)) return;
   await window.desk.unsubscribe(id);
-  set((state) => {
-    const sessions = { ...state.sessions };
-    delete sessions[id];
-    const order = state.order.filter((item) => item !== id);
-    const active = state.active === id ? null : state.active;
-    return { sessions, order, active };
-  });
+  if (forget) setComposer(id, '');
+  keepDrafts();
+  dropSession(id);
   if (get().active === null && view) startDraft(view.summary.workspace);
   if (view) scheduleHistory(view.summary.workspace);
 }

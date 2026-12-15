@@ -6,18 +6,24 @@ import { app, Menu, nativeImage, Notification, Tray, type BrowserWindow, type Me
 
 export type MenuLang = 'zh' | 'en';
 
+const mac = process.platform === 'darwin';
+
 export const BACKGROUND_TEXT = {
   zh: {
     open: '打开 DeskCode',
     quit: '退出 DeskCode',
     noticeTitle: 'DeskCode 仍在后台运行',
-    noticeBody: '对话会继续进行。点托盘图标回到窗口；要彻底退出，在托盘菜单里选「退出 DeskCode」或按 Ctrl+Q。',
+    noticeBody: mac
+      ? '对话会继续进行。点程序坞或菜单栏里的图标回到窗口；要彻底退出，按 Cmd+Q。'
+      : '对话会继续进行。点托盘图标回到窗口；要彻底退出，在托盘菜单里选「退出 DeskCode」或按 Ctrl+Q。',
   },
   en: {
     open: 'Open DeskCode',
     quit: 'Quit DeskCode',
     noticeTitle: 'DeskCode is still running',
-    noticeBody: 'Conversations keep going. Click the tray icon to come back; to quit, choose Quit DeskCode in its menu or press Ctrl+Q.',
+    noticeBody: mac
+      ? 'Conversations keep going. Click the icon in the Dock or the menu bar to come back; press Cmd+Q to quit.'
+      : 'Conversations keep going. Click the tray icon to come back; to quit, choose Quit DeskCode in its menu or press Ctrl+Q.',
   },
 } as const;
 
@@ -101,7 +107,8 @@ export class Background {
         return;
       }
       this.trayFailed = false;
-      this.tray.on('click', () => this.show());
+      // On macOS a click opens the menu, which has "Open DeskCode" first.
+      if (!mac) this.tray.on('click', () => this.show());
     }
     this.tray.setToolTip('DeskCode');
     this.tray.setContextMenu(Menu.buildFromTemplate(trayMenu(lang, { open: () => this.show(), quit: () => app.quit() })));

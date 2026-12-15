@@ -4,11 +4,13 @@
 import { app, BrowserWindow, Menu, nativeTheme, protocol, session, shell, type MenuItemConstructorOptions } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import { IPC_WINDOW, type GuiSettings } from '../shared/ipc';
+import { IPC_MENU, IPC_UPDATE, IPC_WINDOW, type GuiSettings, type MenuCommand } from '../shared/ipc';
 import { Background, type MenuLang } from './background';
 import { Daemon } from './daemon';
 import { Backend } from './ipc';
 import { SettingsStore } from './settings';
+import { adoptShellPath } from './shell-path';
+import { watchForNewCopy } from './update';
 
 const e2e = process.env.DESK_DESKTOP_E2E === '1';
 const devServer = !app.isPackaged ? process.env.ELECTRON_RENDERER_URL : undefined;
@@ -16,6 +18,7 @@ const devRoot = app.isPackaged ? null : path.resolve(app.getAppPath(), '..');
 const rendererDir = path.join(__dirname, '../renderer');
 const preloadFile = path.join(__dirname, '../preload/index.js');
 const APP_URL = 'desk://app/index.html';
+const mac = process.platform === 'darwin';
 
 const settings = new SettingsStore(path.join(app.getPath('userData'), 'settings.json'));
 
@@ -98,7 +101,8 @@ function applyTheme(current: GuiSettings): void {
 }
 
 function createWindow(): BrowserWindow {
-  const icon = path.join(app.getAppPath(), 'resources', 'icon.png');
+  // macOS shows the icon of the application bundle instead.
+  const icon = path.join(app.getAppPath(), 'resources', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
   const win = new BrowserWindow({
     width: 1280,
     height: 840,
@@ -108,7 +112,9 @@ function createWindow(): BrowserWindow {
     title: 'DeskCode',
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#151517' : '#ffffff',
     autoHideMenuBar: true,
-    ...(fs.existsSync(icon) ? { icon } : {}),
+    // On macOS the window's buttons sit in the page's own header.
+    ...(mac ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 17 } } : {}),
+    ...(!mac && fs.existsSync(icon) ? { icon } : {}),
     webPreferences: {
       preload: preloadFile,
       contextIsolation: true,
@@ -164,6 +170,10 @@ const MENU_TEXT = {
     fullscreen: '全屏',
     reload: '重新加载',
     devtools: '开发者工具',
+    settings: '设置…',
+    quit: '退出 DeskCode',
+    newSession: '新建会话',
+    file: '文件',
   },
   en: {
     edit: 'Edit',
@@ -180,6 +190,10 @@ const MENU_TEXT = {
     fullscreen: 'Toggle Full Screen',
     reload: 'Reload',
     devtools: 'Developer Tools',
+    settings: 'Settings…',
+    quit: 'Quit DeskCode',
+    newSession: 'New Session',
+    file: 'File',
   },
 };
 
@@ -189,11 +203,47 @@ function menuLang(current: GuiSettings): MenuLang {
   return app.getLocale().toLowerCase().startsWith('zh') ? 'zh' : 'en';
 }
 
-/** The menu (hidden; Alt shows it) carries the editing and zoom shortcuts. */
+/** Asks the page to do what a menu item says, as its own button would. */
+function fromMenu(command: MenuCommand): void {
+  const win = mainWindow;
+  if (!win || win.isDestroyed()) {
+    if (command === 'quit') app.quit();
+    return;
+  }
+  win.show();
+  win.webContents.send(IPC_MENU, command);
+}
+
+/**
+ * The menu (hidden; Alt shows it) carries the editing and zoom shortcuts.
+ * macOS shows it at the top of the screen, with the application's own menu.
+ */
 function buildMenu(current: GuiSettings): void {
   const dev = !app.isPackaged;
   const text = MENU_TEXT[menuLang(current)];
+  const own: MenuItemConstructorOptions[] = [
+    {
+      label: 'DeskCode',
+      submenu: [
+        { role: 'about', label: 'DeskCode' },
+        { type: 'separator' },
+        { label: text.settings, accelerator: 'Cmd+,', click: () => fromMenu('settings') },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        // Asks first while a conversation is running, like Ctrl+Q elsewhere.
+        { label: text.quit, accelerator: 'Cmd+Q', click: () => fromMenu('quit') },
+      ],
+    },
+    {
+      label: text.file,
+      submenu: [{ label: text.newSession, accelerator: 'Cmd+N', click: () => fromMenu('newSession') }, { type: 'separator' }, { role: 'close' }],
+    },
+  ];
   const template: MenuItemConstructorOptions[] = [
+    ...(mac ? own : []),
     {
       label: text.edit,
       submenu: [
@@ -224,6 +274,7 @@ function buildMenu(current: GuiSettings): void {
           : []),
       ],
     },
+    ...(mac ? ([{ role: 'windowMenu' }] as MenuItemConstructorOptions[]) : []),
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
@@ -254,7 +305,7 @@ if (!app.requestSingleInstanceLock()) {
     notifications: () => settings.get().notifications,
     noticeShown: () => settings.trayNoticeShown(),
     markNotice: () => settings.markTrayNotice(),
-    icons: [path.join(resources, 'tray.png'), path.join(resources, 'icon.png')],
+    icons: [path.join(resources, mac ? 'trayTemplate.png' : 'tray.png'), path.join(resources, 'icon.png')],
     e2e,
   });
   // End-to-end tests read what was copied, notified or exported from here,
@@ -281,6 +332,10 @@ if (!app.requestSingleInstanceLock()) {
 
   // DeskCode launched again while it runs, perhaps hidden: show this one.
   app.on('second-instance', () => background.show());
+  // The Dock icon (macOS) brings the window back.
+  app.on('activate', () => background.show());
+  // Windows groups the window and its notifications under this name.
+  if (process.platform === 'win32') app.setAppUserModelId('org.milorgs.deskcode-desktop');
 
   void app.whenReady().then(() => {
     const current = settings.get();
@@ -291,7 +346,8 @@ if (!app.requestSingleInstanceLock()) {
     backend.register();
     openWindow();
     background.update(current.closeToTray, menuLang(current));
-    void daemon.start();
+    void adoptShellPath().then(() => daemon.start());
+    watchForNewCopy(() => mainWindow?.webContents.send(IPC_UPDATE, true));
   });
 
   // Only when closing the window does not keep DeskCode in the background.

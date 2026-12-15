@@ -6,6 +6,7 @@ import type { SessionView } from '../../state/events';
 import { useT } from '../../state/hooks';
 import { errorText } from '../../state/store';
 import { useUi, type ChangeSource } from '../../state/ui';
+import { ReviewMenu } from '../review/ReviewMenu';
 import { IconButton } from '../common/IconButton';
 import { Spinner } from '../common/Spinner';
 import { DiffView } from '../thread/DiffView';
@@ -151,6 +152,7 @@ export function ChangesPanel({ view }: { view: SessionView | null }) {
           </span>
         )}
         <div className="flex-1" />
+        {rows.length > 0 && <ReviewMenu view={view} scope={source} placement="bottom-end" />}
         <IconButton
           label={layout === 'split' ? t('changes.unified') : t('changes.split')}
           data-testid="diff-layout"

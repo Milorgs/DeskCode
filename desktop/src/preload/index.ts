@@ -2,7 +2,7 @@
 // what the main process pushes. Nothing else of Electron or Node reaches the
 // page.
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
-import { API_METHODS, IPC_DAEMON, IPC_EVENTS, IPC_FOCUS, IPC_INVOKE, IPC_STREAM, IPC_TERMINAL, IPC_UPDATE, IPC_WINDOW } from '../shared/ipc';
+import { API_METHODS, IPC_DAEMON, IPC_EVENTS, IPC_FOCUS, IPC_INVOKE, IPC_MENU, IPC_STREAM, IPC_TERMINAL, IPC_UPDATE, IPC_WINDOW } from '../shared/ipc';
 
 const api: Record<string, unknown> = {};
 for (const method of API_METHODS) {
@@ -26,6 +26,7 @@ api.onTerminal = listen(IPC_TERMINAL);
 api.onFocusSession = listen(IPC_FOCUS);
 api.onWindowShown = listen(IPC_WINDOW);
 api.onUpdateReady = listen(IPC_UPDATE);
+api.onMenu = listen(IPC_MENU);
 // Only the preload can tell where a dropped file is.
 api.pathOf = (file: File) => {
   try {

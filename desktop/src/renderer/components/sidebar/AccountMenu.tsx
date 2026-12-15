@@ -1,10 +1,10 @@
-import { ChevronsUpDown, Cpu, Keyboard, Languages, Monitor, Moon, Power, Settings, Sun, SunMoon } from 'lucide-react';
+import { ChevronsUpDown, CircleArrowUp, Cpu, Keyboard, Languages, Monitor, Moon, Power, RefreshCw, Settings, Signpost, Sun, SunMoon } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { Language, Theme } from '../../../shared/ipc';
 import { initial } from '../../lib/greeting';
 import { SHORTCUTS } from '../../lib/shortcuts';
 import { useT } from '../../state/hooks';
-import { openSettings, quitApp, updateSettings, useStore } from '../../state/store';
+import { openSettings, quitApp, startDraft, toast, updateSettings, useStore } from '../../state/store';
 import { useUi } from '../../state/ui';
 import { MenuItem, Popover } from '../common/Popover';
 
@@ -43,6 +43,13 @@ function Segmented<T extends string>({
   );
 }
 
+/** "12-15 14:30", enough to tell today's copy from yesterday's. */
+function buildStamp(time: number): string {
+  const date = new Date(time);
+  const two = (value: number) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+
 function MenuRow({ icon, label, children }: { icon: ReactNode; label: string; children: ReactNode }) {
   return (
     <div className="flex items-center gap-2.5 px-2.5 py-1 text-[13px]">
@@ -66,6 +73,9 @@ export function AccountMenu() {
   const version = useStore((state) => state.platform?.version ?? '');
   const theme = useStore((state) => state.settings?.theme ?? 'system');
   const language = useStore((state) => state.settings?.language ?? 'system');
+  const built = useStore((state) => state.platform?.built ?? 0);
+  const updateReady = useStore((state) => state.updateReady);
+  const [checking, setChecking] = useState(false);
   const name = user || t('app.name');
   const status =
     daemon.state === 'ready' ? t('daemon.ready', { version: daemon.version ?? '' }) : daemon.state === 'error' ? t('daemon.error.title') : t('daemon.starting');
@@ -75,9 +85,42 @@ export function AccountMenu() {
     close();
     action();
   };
+  const check = async () => {
+    setChecking(true);
+    const result = await window.desk.checkForUpdate();
+    setChecking(false);
+    close();
+    if (!result.ok) toast('error', t('update.failed'));
+    else if (!result.data.newer) toast('info', t('update.latest', { version: result.data.current }));
+    else {
+      toast('info', t('update.newer', { version: result.data.latest }));
+      void window.desk.openExternal(result.data.url);
+    }
+  };
+  // The guide points at the start screen, so it opens there.
+  const guide = () => {
+    const state = useStore.getState();
+    const workspace = state.draft?.workspace || (state.active && state.sessions[state.active]?.summary.workspace) || state.settings?.lastWorkspace || '';
+    if (!state.draft && workspace) startDraft(workspace);
+    setTimeout(() => useUi.setState({ touring: true }), 60);
+  };
   return (
     <div className="shrink-0 px-2 pt-1 pb-2">
-      <div className="relative">
+      {updateReady && (
+        <div className="fade-in mb-1.5 flex items-center gap-2 rounded-xl bg-accent-soft py-1.5 pr-1.5 pl-2.5 text-[12.5px]" data-testid="update-ready">
+          <CircleArrowUp size={14} className="shrink-0 text-accent" />
+          <span className="min-w-0 flex-1 truncate">{t('update.ready')}</span>
+          <button
+            type="button"
+            data-testid="update-restart"
+            onClick={() => void window.desk.relaunch()}
+            className="shrink-0 rounded-lg bg-accent px-2 py-0.5 text-xs font-medium text-accent-fg hover:opacity-90"
+          >
+            {t('update.restart')}
+          </button>
+        </div>
+      )}
+      <div className="relative" data-tour="account">
         <button
           type="button"
           data-testid="account"
@@ -143,9 +186,21 @@ export function AccountMenu() {
             />
           </MenuRow>
           <div className="my-1 h-px bg-line" />
+          <MenuItem icon={<Signpost size={14} />} label={t('cmd.tour')} testId="account-tour" onSelect={then(guide)} />
+          <MenuItem
+            icon={<RefreshCw size={14} className={checking ? 'animate-spin' : ''} />}
+            label={t(checking ? 'update.checking' : 'update.check')}
+            testId="account-update"
+            onSelect={() => !checking && void check()}
+          />
           <MenuItem icon={<Power size={14} />} label={t('cmd.quit')} keys={SHORTCUTS.quit} testId="account-quit" onSelect={then(quitApp)} />
           <div className="px-2.5 pt-1 pb-0.5 text-[11px] text-faint" data-testid="account-versions">
             {t('account.versions', { app: version, engine: daemon.version ?? '—' })}
+            {built > 0 && (
+              <span className="block" data-testid="account-built">
+                {t('account.built', { time: buildStamp(built) })}
+              </span>
+            )}
           </div>
         </Popover>
       </div>

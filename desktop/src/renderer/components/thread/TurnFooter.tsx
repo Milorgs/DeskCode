@@ -1,8 +1,11 @@
-import { CircleCheck, CircleStop, CircleX, ListChecks, Play, RotateCw } from 'lucide-react';
+import { CircleCheck, CircleStop, CircleX, FileDiff, ListChecks, Play, RotateCw } from 'lucide-react';
 import type { TurnStatus } from '../../../shared/protocol';
 import { formatDuration, formatTokens } from '../../lib/format';
 import { useT } from '../../state/hooks';
+import type { SessionView } from '../../state/events';
 import { approvePlan } from '../../state/store';
+import { openDrawer, useUi } from '../../state/ui';
+import { ReviewMenu } from '../review/ReviewMenu';
 
 export function TurnFooter({
   status,
@@ -10,6 +13,9 @@ export function TurnFooter({
   durationMs,
   error,
   last,
+  files = 0,
+  view,
+  turnId,
   onRetry,
 }: {
   status: TurnStatus;
@@ -17,6 +23,10 @@ export function TurnFooter({
   durationMs: number | null;
   error: string;
   last: boolean;
+  /** How many files the turn changed: it offers to show them, and a review of them. */
+  files?: number;
+  view?: SessionView;
+  turnId?: string;
   /** Offered on the last turn when it failed or was stopped. */
   onRetry?: () => void;
 }) {
@@ -41,6 +51,24 @@ export function TurnFooter({
             <RotateCw size={12} />
             {t('thread.retry')}
           </button>
+        )}
+        {files > 0 && view && (
+          <span className="ml-1 flex items-center gap-0.5" data-testid="turn-changes">
+            <button
+              type="button"
+              title={t('review.view')}
+              data-testid="turn-view-changes"
+              onClick={() => {
+                useUi.setState({ changeSource: 'session' });
+                openDrawer('changes');
+              }}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-muted hover:bg-hover hover:text-fg"
+            >
+              <FileDiff size={13} />
+              {t('review.files', { count: files })}
+            </button>
+            {turnId && <ReviewMenu view={view} scope={turnId} />}
+          </span>
         )}
       </div>
       {error && status !== 'cancelled' && (

@@ -17,6 +17,7 @@ const dirs = {
   cache: path.join(root, 'cache'),
   data: path.join(root, 'data'),
   work: path.join(root, 'work'),
+  other: path.join(root, 'other'),
   shots: path.join(root, 'screens'),
 };
 const shotDir = process.env.DESK_E2E_SHOTS ?? dirs.shots;
@@ -49,7 +50,7 @@ function prepare(port: number): void {
   fs.mkdirSync(path.join(dirs.config, 'DeskCode Desktop'), { recursive: true });
   fs.writeFileSync(
     path.join(dirs.config, 'DeskCode Desktop', 'settings.json'),
-    JSON.stringify({ workspaces: [dirs.work], lastWorkspace: dirs.work, language: 'zh' }),
+    JSON.stringify({ workspaces: [dirs.work, dirs.other], lastWorkspace: dirs.work, language: 'zh', tourSeen: true }),
   );
   fs.writeFileSync(path.join(dirs.work, 'README.md'), '# Demo\n\nA small project with a greet() helper.\n');
   fs.mkdirSync(path.join(dirs.work, 'src'), { recursive: true });
@@ -197,7 +198,7 @@ function daemonStatus(): Promise<{ source?: string; bin?: string }> {
 test('starts its own desk serve with a private token', async () => {
   expect(await app.evaluate(({ app: electronApp }) => electronApp.isPackaged)).toBe(!!installed);
   await expect(page.getByTestId('daemon-dot')).toHaveAttribute('data-state', 'ready');
-  await expect(page.getByTestId('workspace')).toHaveAttribute('data-workspace', dirs.work);
+  await expect(page.getByTestId('workspace').first()).toHaveAttribute('data-workspace', dirs.work);
   // An installed app runs the engine it ships with, whatever desk is on PATH.
   const status = await daemonStatus();
   expect(status.source).toBe(installed ? 'bundled' : 'env');
@@ -267,12 +268,23 @@ test('greets on the start screen, with ready-made requests', async () => {
   // The workspace in the sentence lists the workspaces to start in.
   await page.getByTestId('start-workspace').click();
   const option = page.getByTestId('workspace-option');
-  await expect(option).toHaveCount(1);
-  await expect(option).toContainText('work');
+  await expect(option).toHaveCount(2);
+  await expect(option.first()).toContainText('work');
   await expect(page.getByTestId('workspace-add')).toBeVisible();
-  await option.click();
+  // What was typed comes along to the workspace picked.
+  await page.keyboard.press('Escape');
+  await input.fill('换个地方做这件事');
+  await page.getByTestId('start-workspace').click();
+  await option.filter({ hasText: 'other' }).click();
   await expect(option).toHaveCount(0);
+  await expect(page.getByTestId('start-prompt')).toContainText('other');
+  await expect(input).toHaveValue('换个地方做这件事');
+  await page.getByTestId('start-workspace').click();
+  await option.filter({ hasText: 'work' }).first().click();
+  await expect(page.getByTestId('start-prompt')).toContainText('work');
+  await expect(input).toHaveValue('换个地方做这件事');
   await expect(input).toBeFocused();
+  await input.fill('');
 });
 
 test('streams a Markdown reply into a new session', async () => {
@@ -615,11 +627,13 @@ test('invites other AIs into the conversation', async () => {
   await expect(form.getByTestId('member-name')).toHaveValue('评审');
   await expect(form.getByTestId('member-persona')).toHaveValue(/代码评审/);
   await expect(form.getByTestId('member-permission-read')).toHaveAttribute('aria-checked', 'true');
-  await expect(form.getByTestId('member-form-join')).toHaveAttribute('aria-checked', 'true');
+  // A reviewer speaks about changes unless told otherwise.
+  await expect(form.getByTestId('member-when-review')).toHaveAttribute('aria-checked', 'true');
+  await form.getByTestId('member-when-always').click();
   await shot('20-member-form');
   await form.getByTestId('member-save').click();
   await expect(memberCard('评审')).toContainText('可查看代码');
-  await expect(memberCard('评审').getByTestId('member-join')).toHaveAttribute('aria-checked', 'true');
+  await expect(memberCard('评审').getByTestId('member-when-always')).toHaveAttribute('aria-checked', 'true');
   // A second one on the other model, that speaks only when named.
   await panel.getByTestId('member-add').click();
   await form.getByTestId('member-name').fill('评审');
@@ -629,11 +643,11 @@ test('invites other AIs into the conversation', async () => {
   await form.getByTestId('member-name').fill('Tester');
   await form.getByTestId('member-model').selectOption('fake-b');
   await form.getByTestId('member-permission-chat').click();
-  await form.getByTestId('member-form-join').click();
+  await form.getByTestId('member-when-named').click();
   await form.getByTestId('member-save').click();
   await expect(memberCard('Tester')).toContainText('只讨论');
   await expect(memberCard('Tester')).toContainText('fake-model-b');
-  await expect(memberCard('Tester').getByTestId('member-join')).toHaveAttribute('aria-checked', 'false');
+  await expect(memberCard('Tester').getByTestId('member-when-named')).toHaveAttribute('aria-checked', 'true');
   await expect(page.getByTestId('open-members')).toBeVisible();
 
   // After DeskCode, the member that joined the discussion speaks; the other stays quiet.
@@ -666,8 +680,8 @@ test('invites other AIs into the conversation', async () => {
   await expect(memberCard('评审')).toContainText('词元');
 
   // Switched off, it stays quiet too.
-  await memberCard('评审').getByTestId('member-join').click();
-  await expect(memberCard('评审').getByTestId('member-join')).toHaveAttribute('aria-checked', 'false');
+  await memberCard('评审').getByTestId('member-when-named').click();
+  await expect(memberCard('评审').getByTestId('member-when-named')).toHaveAttribute('aria-checked', 'true');
   await send('不用成员了');
   await turnDone();
   await expect.poll(speakerNames).toEqual(['DeskCode', '评审', 'Tester', '评审', 'DeskCode']);
@@ -697,6 +711,199 @@ test('invites other AIs into the conversation', async () => {
   await expect(panel2.getByTestId('main-mode')).toHaveText('询问');
   await page.getByTestId('drawer-close').click();
   expect(await page.content()).not.toContain(KEY);
+});
+
+test('lets several AIs discuss a question and goes on from the conclusion', async () => {
+  await page.getByTestId('composer-input').click();
+  await page.keyboard.press('Control+N');
+  await expect(page.getByTestId('draft')).toBeVisible();
+  // The table is laid with people on the other models; nobody is invited until the question goes out.
+  await page.getByTestId('discuss').click();
+  const seats = page.getByTestId('table').getByTestId('seat');
+  await expect(seats).toHaveCount(3);
+  await expect(seats.nth(1)).toHaveAttribute('data-seat', '架构师');
+  await expect(seats.nth(1)).toContainText('fake-model');
+  await expect(page.getByTestId('composer-input')).toHaveAttribute('placeholder', /大家讨论/);
+  // One speaker is no discussion.
+  await seats.nth(1).getByRole('button').first().click();
+  await seats.nth(2).getByRole('button').first().click();
+  await page.getByTestId('composer-input').fill('缓存要不要加过期时间？');
+  await expect(page.getByTestId('send')).toBeDisabled();
+  await seats.nth(1).getByRole('button').first().click();
+  await seats.nth(2).getByRole('button').first().click();
+  await shot('29-table');
+  await markTurn();
+  await page.getByTestId('composer-input').press('Enter');
+  const board = page.getByTestId('discussion');
+  await expect(board.getByTestId('statement')).toHaveCount(3);
+  await turnDone();
+  await expect(board).toHaveAttribute('data-status', 'done');
+  await expect(board.getByTestId('statement')).toHaveCount(6);
+  await expect(board.locator('[data-testid="statement"][data-member="架构师"][data-round="2"]')).toContainText('这个方案可行');
+  await expect(board.getByTestId('conclusion')).toBeVisible();
+  // The next message goes to DeskCode alone again.
+  await expect(page.getByTestId('table')).toHaveCount(0);
+  await shot('30-discussion');
+  await markTurn();
+  await board.getByTestId('follow-conclusion').click();
+  await turnDone();
+  await expect(page.getByTestId('user-message').last()).toContainText('按讨论的结论开始做');
+  await expect(page.getByTestId('follow-conclusion')).toHaveCount(0);
+});
+
+test('has changes reviewed, and a review can send DeskCode back', async () => {
+  for (const file of ['demo.py', 'notes.md']) fs.rmSync(path.join(dirs.work, file), { force: true });
+  await page.getByTestId('mode-pill').click();
+  await page.getByTestId('mode-full').click();
+  await send('edit 写一个 demo.py review-fix');
+  await turnDone();
+  // Offered under the turn that changed a file: any model, or a member.
+  await page.getByTestId('turn-changes').last().getByTestId('review-ask').click();
+  await page.getByTestId('review-always').click();
+  await markTurn();
+  await page.getByTestId('review-model').first().click();
+  await turnDone();
+  const review = page.getByTestId('review').last();
+  await expect(review).toHaveAttribute('data-verdict', 'changes');
+  await expect(review).toContainText('补一份 notes.md');
+  await expect(review).not.toContainText('结论：');
+  await shot('31-review');
+  // The reviewer stays on, and now sends the work back by itself.
+  await page.getByTestId('open-members').click();
+  await expect(memberCard('评审').getByTestId('member-when-review')).toHaveAttribute('aria-checked', 'true');
+  await page.getByTestId('drawer-close').click();
+  await markTurn();
+  await review.getByTestId('review-apply').click();
+  await turnDone();
+  await expect(page.getByTestId('review').last()).toHaveAttribute('data-verdict', 'pass');
+  expect(fs.existsSync(path.join(dirs.work, 'notes.md'))).toBe(true);
+  await expect(page.getByTestId('review-apply')).toHaveCount(0);
+  await page.getByTestId('mode-pill').click();
+  await page.getByTestId('mode-ask').click();
+});
+
+test('keeps members for later conversations', async () => {
+  await page.getByTestId('open-members').click();
+  await memberCard('架构师').hover();
+  await memberCard('架构师').getByTestId('member-keep').click();
+  await expect(page.getByTestId('toast').last()).toContainText('架构师');
+  expect(guiSettings().savedMembers).toMatchObject([{ name: '架构师', auto: false }]);
+  await page.getByTestId('new-session').click();
+  const kept = page.getByTestId('kept-member');
+  await expect(kept).toHaveCount(1);
+  await kept.getByTestId('kept-auto').click();
+  await expect(kept.getByTestId('kept-auto')).toHaveAttribute('aria-checked', 'true');
+  await page.getByTestId('drawer-close').click();
+  // It is there from the first message on.
+  await page.getByTestId('new-session').click();
+  await expect(page.getByTestId('start-team')).toContainText('架构师');
+  await send('有人一起吗');
+  await turnDone();
+  await page.getByTestId('open-members').click();
+  await expect(memberCard('架构师')).toBeVisible();
+  await memberCard('架构师').getByTestId('member-keep').click();
+  await expect.poll(() => guiSettings().savedMembers).toEqual([]);
+  await page.getByTestId('drawer-close').click();
+});
+
+test('takes files dropped on the window', async () => {
+  const input = page.getByTestId('composer-input');
+  fs.writeFileSync(path.join(root, 'elsewhere.txt'), 'x');
+  fs.writeFileSync(path.join(dirs.work, 'dot.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64'));
+  const cdp = await page.context().newCDPSession(page);
+  const drop = async (file: string, until: 'dragOver' | 'drop' = 'drop') => {
+    const data = { items: [], files: [file], dragOperationsMask: 1 };
+    for (const type of ['dragEnter', 'dragOver', 'drop'] as const) {
+      await cdp.send('Input.dispatchDragEvent', { type, x: 700, y: 300, data });
+      if (type === until) return;
+    }
+  };
+  await input.fill('看看');
+  await drop(path.join(dirs.work, 'src', 'app.py'), 'dragOver');
+  await expect(page.getByTestId('drop-hint')).toBeVisible();
+  await drop(path.join(dirs.work, 'src', 'app.py'));
+  await expect(page.getByTestId('drop-hint')).toHaveCount(0);
+  await expect(input).toHaveValue('看看 @src/app.py ');
+  await drop(path.join(dirs.work, 'dot.png'));
+  await expect(page.locator('[data-testid="composer"] img')).toHaveCount(1);
+  await drop(path.join(root, 'elsewhere.txt'));
+  await expect(page.getByTestId('toast').last()).toContainText('只能引用工作区里的文件');
+  await expect(input).toHaveValue('看看 @src/app.py ');
+  await page.getByRole('button', { name: '移除' }).first().click();
+  await input.fill('');
+  fs.rmSync(path.join(dirs.work, 'dot.png'));
+});
+
+test('finds words in the conversation and in saved ones', async () => {
+  await send('markdown 再介绍一次');
+  await turnDone();
+  await page.keyboard.press('Control+F');
+  await page.getByTestId('find-input').fill('src/');
+  await expect(page.getByTestId('find-count')).toHaveText(/^1 \/ \d+$/);
+  await page.getByTestId('find-input').press('Enter');
+  await expect(page.getByTestId('find-count')).toHaveText(/^2 \/ \d+$/);
+  await shot('32-find');
+  await page.getByTestId('find-input').fill('没有这句话');
+  await expect(page.getByTestId('find-count')).toHaveText('没有找到');
+  await page.getByTestId('find-input').press('Escape');
+  await expect(page.getByTestId('find-bar')).toHaveCount(0);
+  // Ctrl+K also looks inside conversations: these words are only in a reply.
+  await page.keyboard.press('Control+K');
+  await page.getByTestId('palette-input').fill('答案是 42');
+  const hit = page.getByTestId('palette-item').filter({ hasText: '答案是 42' });
+  await expect(hit).toHaveCount(1);
+  await hit.click();
+  await expect(page.getByTestId('session-title')).toContainText('markdown 介绍一下项目');
+});
+
+test('stays at the end of the conversation when the space around it changes', async () => {
+  const thread = page.getByTestId('thread');
+  const below = () => thread.evaluate((element) => {
+    const box = element as unknown as { scrollHeight: number; scrollTop: number; clientHeight: number };
+    return Math.round(box.scrollHeight - box.scrollTop - box.clientHeight);
+  });
+  await page.getByTestId('session-row').filter({ hasText: 'markdown 介绍一下项目' }).first().click();
+  await expect.poll(below).toBeLessThan(4);
+  await page.getByTestId('open-terminal').click();
+  await expect(page.getByTestId('terminal-panel')).toBeVisible();
+  await expect.poll(below).toBeLessThan(4);
+  await expect(page.getByTestId('scroll-bottom')).toHaveCount(0);
+  await page.getByTestId('composer-input').fill('一\n二\n三\n四\n五\n六');
+  await expect.poll(below).toBeLessThan(4);
+  await page.getByTestId('composer-input').fill('');
+  await page.getByTestId('drawer-close').click();
+  await expect.poll(below).toBeLessThan(4);
+  // Someone reading further up is left where they are.
+  await thread.hover();
+  await page.mouse.wheel(0, -600);
+  await expect(page.getByTestId('scroll-bottom')).toBeVisible();
+  await page.getByTestId('scroll-bottom').click();
+  await expect.poll(below).toBeLessThan(4);
+});
+
+test('fits narrow windows', async () => {
+  await page.setViewportSize({ width: 960, height: 700 });
+  await page.getByTestId('open-changes').click();
+  const drawer = page.getByTestId('drawer');
+  await expect(drawer).toHaveAttribute('data-over', 'true');
+  const composer = (await page.getByTestId('composer').boundingBox())?.width ?? 0;
+  expect(composer).toBeGreaterThan(600);
+  await page.getByTestId('drawer-close').click();
+  // The sidebar goes away on its own, and comes back over the conversation.
+  await page.setViewportSize({ width: 720, height: 600 });
+  await expect(page.getByTestId('sidebar')).toHaveCount(0);
+  await page.getByTestId('sidebar-show').click();
+  await expect(page.getByTestId('sidebar-backdrop')).toBeVisible();
+  await shot('33-narrow');
+  await page.getByTestId('new-session').click();
+  await expect(page.getByTestId('sidebar')).toHaveCount(0);
+  const send = await page.getByTestId('send').boundingBox();
+  expect((send?.x ?? 0) + (send?.width ?? 0)).toBeLessThan(720);
+  await page.setViewportSize({ width: 1360, height: 880 });
+  await page.keyboard.press('Control+B');
+  await expect(page.getByTestId('sidebar')).toHaveCount(0);
+  await page.keyboard.press('Control+B');
+  await expect(page.getByTestId('sidebar')).toBeVisible();
 });
 
 /** What the main process noted instead of touching the clipboard or the desktop (end-to-end mode). */
@@ -877,7 +1084,7 @@ test('follows the theme setting', async () => {
 test('keeps settings, theme, language and Quit in the bottom-left corner', async () => {
   const account = page.getByTestId('account');
   await account.click();
-  await expect(page.getByTestId('account-versions')).toHaveText(/^DeskCode \d+\.\d+\.\d+ · desk \d+\.\d+\.\d+$/);
+  await expect(page.getByTestId('account-versions')).toHaveText(/^DeskCode \d+\.\d+\.\d+ · desk \d+\.\d+\.\d+\s*构建于 \d{4}-\d\d-\d\d \d\d:\d\d$/);
   await expect(page.getByTestId('account-theme-light')).toHaveAttribute('aria-checked', 'true');
   await expect(page.getByTestId('account-language-zh')).toHaveAttribute('aria-checked', 'true');
   await expect(page.getByTestId('account-quit')).toContainText('Ctrl+Q');
@@ -1033,6 +1240,9 @@ test('keeps running in the background after the window is closed', async () => {
 });
 
 test('comes back as history after a restart', async () => {
+  await page.getByTestId('new-session').click();
+  await page.getByTestId('composer-input').fill('写到一半的话');
+  await page.waitForTimeout(600);
   // Quit in the corner menu quits even though closing the window would not; nothing runs, so it does not ask.
   const exited = new Promise<void>((resolve) => app.once('close', () => resolve()));
   await page.getByTestId('account').click();
@@ -1040,7 +1250,11 @@ test('comes back as history after a restart', async () => {
   await exited;
   await launch();
   await expect(page.getByTestId('daemon-dot')).toHaveAttribute('data-state', 'ready');
-  const history = page.getByTestId('history-row').filter({ hasText: 'markdown' });
+  await expect(page.getByTestId('composer-input')).toHaveValue('写到一半的话');
+  await page.getByTestId('composer-input').fill('');
+  // The oldest conversations are behind "show more" by now.
+  await page.getByRole('button', { name: /显示更多/ }).click();
+  const history = page.getByTestId('history-row').filter({ hasText: 'markdown 介绍一下项目' });
   await expect(history).toHaveCount(1);
   await history.click();
   await expect(page.getByTestId('user-message').first()).toContainText('markdown 介绍一下项目');
@@ -1051,7 +1265,7 @@ test('comes back as history after a restart', async () => {
   await expect.poll(speakerNames).toEqual(['DeskCode', '评审', 'Tester', '评审', 'DeskCode']);
   await page.getByTestId('open-members').click();
   await expect(page.getByTestId('member-card')).toHaveCount(2);
-  await expect(memberCard('评审').getByTestId('member-join')).toHaveAttribute('aria-checked', 'false');
+  await expect(memberCard('评审').getByTestId('member-when-named')).toHaveAttribute('aria-checked', 'true');
   await expect(memberCard('评审').getByTestId('member-permission')).toHaveText('只讨论');
   await expect(memberCard('Tester').getByTestId('member-model-chip')).toHaveText('fake-model');
   await expect(memberCard('Tester')).toContainText('只讨论');

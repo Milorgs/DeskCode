@@ -5,7 +5,8 @@ import { defineConfig } from 'electron-vite';
 export default defineConfig({
   main: {
     // node-pty is native: loaded from node_modules at run time, never bundled.
-    build: { externalizeDeps: { include: ['node-pty'] } },
+    // original-fs is Electron's own: fs without its view into archives.
+    build: { externalizeDeps: { include: ['node-pty'] }, rollupOptions: { external: ['original-fs'] } },
   },
   preload: {
     // A sandboxed preload must be one CommonJS file without imports.

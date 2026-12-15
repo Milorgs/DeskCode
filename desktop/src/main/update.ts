@@ -2,8 +2,9 @@
 // over this one while it runs (a restart switches to it), or released on
 // GitHub (asked only when the user wants to know).
 import { app, net } from 'electron';
-import fs from 'node:fs';
 import path from 'node:path';
+// Electron's own fs shows an archive as a directory with made-up times.
+import fs from 'original-fs';
 import type { ApiResult, UpdateCheck } from '../shared/ipc';
 
 const RELEASES = 'https://github.com/Milorgs/DeskCode/releases';
@@ -17,7 +18,6 @@ function bundle(): string {
 
 function stamp(file: string): { ino: number; mtimeMs: number } | null {
   try {
-    // Electron answers for paths inside an archive; the archive itself is asked for directly.
     const stat = fs.statSync(file);
     return { ino: stat.ino, mtimeMs: stat.mtimeMs };
   } catch {
@@ -65,7 +65,7 @@ export async function checkForUpdate(current: string): Promise<ApiResult<UpdateC
     const release = (await response.json()) as { tag_name?: unknown };
     const latest = typeof release.tag_name === 'string' ? release.tag_name.replace(/^v/, '') : '';
     if (!/^\d+(\.\d+)*/.test(latest)) return { ok: false, status: 0, error: 'GitHub: no release found' };
-    return { ok: true, status: 200, data: { current, latest, newer: compareVersions(latest, current) > 0, url: `${RELEASES}/latest` } };
+    return { ok: true, data: { current, latest, newer: compareVersions(latest, current) > 0, url: `${RELEASES}/latest` } };
   } catch {
     return { ok: false, status: 0, error: 'unreachable' };
   }

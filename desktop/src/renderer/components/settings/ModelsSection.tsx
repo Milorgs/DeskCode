@@ -1,6 +1,7 @@
 import { Pencil, Plus, Trash } from 'lucide-react';
 import { useState } from 'react';
 import type { Provider } from '../../../shared/protocol';
+import { tildePath } from '../../lib/format';
 import { useT } from '../../state/hooks';
 import { deleteProvider, setActiveProvider, toast, useStore } from '../../state/store';
 import { askConfirm } from '../../state/ui';
@@ -13,6 +14,7 @@ type View = { kind: 'list' } | { kind: 'add' } | { kind: 'edit'; provider: Provi
 export function ModelsSection() {
   const t = useT();
   const providers = useStore((state) => state.providers);
+  const platform = useStore((state) => state.platform);
   const [view, setView] = useState<View>({ kind: 'list' });
 
   if (view.kind !== 'list') {
@@ -83,7 +85,7 @@ export function ModelsSection() {
         </ul>
       )}
       <div className="flex items-start justify-between gap-4">
-        <p className="text-xs text-faint">{t('models.shared')}</p>
+        <p className="text-xs text-faint">{t('models.shared', { path: tildePath(platform?.configDir ?? '', platform?.home ?? '') })}</p>
         <button
           type="button"
           onClick={() => setView({ kind: 'add' })}

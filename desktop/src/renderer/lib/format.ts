@@ -1,28 +1,42 @@
 // Small formatting helpers shared by the views.
 
+// Paths come from the machine desk runs on: Windows ones use "\\", and a
+// drive ("C:\\") is their root.
+const WINDOWS = /^(?:[A-Za-z]:[\\/]|\\\\)/;
+
+function lastSeparator(path: string): number {
+  return WINDOWS.test(path) ? Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) : path.lastIndexOf('/');
+}
+
+function trimEnd(path: string): string {
+  return WINDOWS.test(path) ? path.replace(/[\\/]+$/, '') : path.replace(/\/+$/, '');
+}
+
 export function basename(path: string): string {
-  const trimmed = path.replace(/\/+$/, '');
-  const index = trimmed.lastIndexOf('/');
+  const trimmed = trimEnd(path);
+  const index = lastSeparator(trimmed);
   return index >= 0 ? trimmed.slice(index + 1) || '/' : trimmed;
 }
 
 export function dirname(path: string): string {
-  const trimmed = path.replace(/\/+$/, '');
-  const index = trimmed.lastIndexOf('/');
+  const trimmed = trimEnd(path);
+  const index = lastSeparator(trimmed);
   return index > 0 ? trimmed.slice(0, index) : '/';
 }
 
 /** Path relative to the workspace when it is inside it, else as given. */
 export function relativePath(path: string, workspace: string): string {
   if (!workspace || !path) return path;
-  const root = workspace.endsWith('/') ? workspace : `${workspace}/`;
   if (path === workspace) return '.';
-  return path.startsWith(root) ? path.slice(root.length) : path;
+  const base = trimEnd(workspace);
+  const next = path[base.length];
+  const separator = next === '/' || (next === '\\' && WINDOWS.test(workspace));
+  return path.startsWith(base) && separator ? path.slice(base.length + 1) : path;
 }
 
 /** "~/x" for paths under the home directory. */
 export function tildePath(path: string, home: string): string {
-  if (home && (path === home || path.startsWith(`${home}/`))) return `~${path.slice(home.length)}`;
+  if (home && (path === home || path.startsWith(`${home}/`) || (WINDOWS.test(home) && path.startsWith(`${home}\\`)))) return `~${path.slice(home.length)}`;
   return path;
 }
 

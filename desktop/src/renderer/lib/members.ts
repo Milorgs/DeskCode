@@ -24,11 +24,15 @@ export function memberNameProblem(name: string, others: SessionMember[]): Messag
 // Hues that stay apart from each other and from the accent, in both themes.
 const HUES = [205, 155, 28, 335, 265, 185, 95, 5];
 
-/** A stable hue for a member: the same member keeps its colour everywhere. */
-export function memberHue(id: string): number {
-  let hash = 0;
-  for (let index = 0; index < id.length; index++) hash = (hash * 31 + id.charCodeAt(index)) >>> 0;
-  return HUES[hash % HUES.length];
+/**
+ * A member's hue, from its name: the same colour before and after it joins,
+ * and in every conversation. FNV-1a, from a start that keeps the ready-made
+ * roles apart in both languages.
+ */
+export function memberHue(name: string): number {
+  let hash = 2166136267;
+  for (let index = 0; index < name.length; index++) hash = Math.imul(hash ^ name.charCodeAt(index), 16777619) >>> 0;
+  return HUES[((hash ^ (hash >>> 15)) >>> 0) % HUES.length];
 }
 
 /** The first letter of a name: a whole character, upper case for Latin. */

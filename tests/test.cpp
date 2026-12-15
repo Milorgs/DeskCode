@@ -6103,7 +6103,9 @@ static void test_serve_v2(){
                 for(int seen=most_openings.load();seen<now&&!most_openings.compare_exchange_weak(seen,now););
                 for(int i=0;i<40&&most_openings<2;i++)std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
-            if(has("Close this discussion")||has("请你收尾这次讨论"))text="THE_CONCLUSION";
+            // The first try at a conclusion asks for a tool nobody offered.
+            if(has("Close this discussion")||has("请你收尾这次讨论")){tool="write_file";tool_args=R"({"path":"conclusion.txt","content":"x\n","expected_sha256":null})";}
+            else if(has("Tools cannot be used here")||has("这里不能使用工具"))text="THE_CONCLUSION";
             else if(opening)text=model_name+"_OPENS";
             else if(has("DISCUSS_IT")&&(has("Round 2 of the discussion")||has("讨论进入第 2 轮")))text=model_name+"_ANSWERS";
             else if(model_name=="member-model"&&(system_text.find("Verdict: pass")!=std::string::npos||system_text.find("结论：通过")!=std::string::npos))
@@ -6915,6 +6917,7 @@ static void test_serve_v2(){
             CHECK(last&&!strcmp(sget(last,"role"),"discussion")&&!strcmp(sget(last,"status"),"done")&&!strcmp(sget(last,"conclusion"),"THE_CONCLUSION")
                   &&alen(get(last,"members"))==3&&alen(get(last,"statements"))==6);
             CHECK(last&&!strcmp(sget(at(get(last,"statements"),5),"text"),"member-chat_ANSWERS"));
+            CHECK(access((std::string(a.root)+"/conclusion.txt").c_str(),F_OK)!=0);
         }
         // DeskCode goes on from the conclusion.
         wait_done(prompt(R"({"prompt":"AFTER_DISCUSSION"})"));
@@ -7022,6 +7025,17 @@ static void test_serve_v2(){
         std::lock_guard lock(bodies_mutex);
         const std::string &last=bodies.back();
         CHECK(last.find("RESUMED_FLOW")!=std::string::npos&&last.find("SUMMARY_OF_WORK")!=std::string::npos);
+    }
+    // Words anywhere in the conversation find it, whoever said them.
+    {
+        JsonPtr found=json_of(http("GET","/api/search?q=the_conc","",code));
+        J *hits=get(found.get(),"results");
+        CHECK(code==200&&alen(hits)==1&&cid==sget(at(hits,0),"id")&&!strcmp(sget(at(hits,0),"title"),"Renamed v2"));
+        CHECK(alen(hits)&&strstr(sget(at(hits,0),"snippet"),"THE_CONCLUSION"));
+        JsonPtr none=json_of(http("GET","/api/search?q=nowhere-to-be-found","",code));
+        CHECK(code==200&&!alen(get(none.get(),"results")));
+        http("GET","/api/search?q=","",code);
+        CHECK(code==400);
     }
     // 12. Closing with forget deletes the saved conversation.
     {

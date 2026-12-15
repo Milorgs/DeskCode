@@ -3,6 +3,10 @@
 // the unit tests drive the same code with recorded events.
 import type {
   AttachmentRecord,
+  DiscussionEvent,
+  DiscussionSeat,
+  DiscussionStatement,
+  DiscussionStatus,
   PermissionRequest,
   PlanEntry,
   SessionSnapshot,
@@ -16,6 +20,7 @@ import type {
   ToolMeta,
   ToolStatus,
   TurnStatus,
+  Verdict,
 } from '../../shared/protocol';
 
 export interface ToolCallView {
@@ -41,8 +46,10 @@ export interface Authored {
 }
 
 export type TimelineItem =
-  | { type: 'user'; key: string; turnId: string; text: string; attachments: AttachmentRecord[] }
-  | ({ type: 'assistant'; key: string; text: string; streaming: boolean } & Authored)
+  /** fixRound: sent by a review that asked for changes, the first or second time. */
+  | { type: 'user'; key: string; turnId: string; text: string; attachments: AttachmentRecord[]; fixRound?: number }
+  | ({ type: 'assistant'; key: string; text: string; streaming: boolean; verdict?: Verdict } & Authored)
+  | Discussion
   | ({ type: 'thought'; key: string; text: string; streaming: boolean; startedAt: number | null; endedAt: number | null } & Authored)
   | ({ type: 'tool'; key: string; call: ToolCallView } & Authored)
   /** A member's turn that ended without a reply. */
@@ -51,10 +58,24 @@ export type TimelineItem =
   | { type: 'compaction'; key: string; text: string }
   | { type: 'turn_end'; key: string; turnId: string; status: TurnStatus; tokens: number; error: string; durationMs: number | null };
 
+/** Several AIs on one question: everyone's words round by round, then DeskCode's conclusion. */
+export interface Discussion {
+  type: 'discussion';
+  key: string;
+  turnId: string;
+  rounds: number;
+  seats: DiscussionSeat[];
+  statements: DiscussionStatement[];
+  conclusion: string;
+  /** concluding: DeskCode is writing the conclusion. */
+  status: DiscussionStatus | 'concluding';
+}
+
 export interface QueuedPrompt {
   turnId: string;
   text: string;
   attachments: AttachmentRecord[];
+  fixRound?: number;
 }
 
 export interface SessionView {
@@ -123,6 +144,10 @@ function toolStatus(value: unknown): ToolStatus {
   return value === 'pending' || value === 'in_progress' || value === 'completed' || value === 'failed' ? value : 'completed';
 }
 
+function discussionStatus(value: unknown): DiscussionStatus {
+  return value === 'running' || value === 'cancelled' || value === 'failed' ? value : 'done';
+}
+
 function planFromTodos(todos: unknown): PlanEntry[] {
   if (!Array.isArray(todos)) return [];
   return todos
@@ -160,7 +185,8 @@ export function fromSnapshot(snapshot: SessionSnapshot, now: number, previous?: 
   transcript.forEach((entry, index) => {
     const key = `k${view.nextKey++}`;
     if (entry.role === 'user') {
-      const record = { turnId: entry.turn_id ?? '', text: entry.text ?? '', attachments: entry.attachments ?? [] };
+      const record: QueuedPrompt = { turnId: entry.turn_id ?? '', text: entry.text ?? '', attachments: entry.attachments ?? [] };
+      if (entry.fix_round) record.fixRound = entry.fix_round;
       if (queuedIndexes.has(index)) {
         view.queue.push(record);
         return;
@@ -171,7 +197,19 @@ export function fromSnapshot(snapshot: SessionSnapshot, now: number, previous?: 
         view.started[record.turnId] = previous?.started[record.turnId] ?? now;
       }
     } else if (entry.role === 'assistant') {
-      view.items.push({ type: 'assistant', key, text: entry.text ?? '', streaming: false, ...authorOf(entry.author, entry.author_name, view) });
+      const by = authorOf(entry.author, entry.author_name, view);
+      view.items.push({ type: 'assistant', key, text: entry.text ?? '', streaming: false, ...by, ...(entry.verdict ? { verdict: entry.verdict } : {}) });
+    } else if (entry.role === 'discussion') {
+      view.items.push({
+        type: 'discussion',
+        key,
+        turnId: entry.turn_id ?? '',
+        rounds: entry.rounds ?? 1,
+        seats: Array.isArray(entry.members) ? entry.members : [],
+        statements: Array.isArray(entry.statements) ? entry.statements.map((said) => ({ ...said })) : [],
+        conclusion: entry.conclusion ?? '',
+        status: discussionStatus(entry.status),
+      });
     } else if (entry.role === 'tool') {
       view.items.push({
         type: 'tool',
@@ -277,6 +315,7 @@ function applyOne(view: SessionView, event: StreamEvent, now: number): void {
         turnId: typeof data.turn_id === 'string' ? data.turn_id : '',
         text: typeof data.text === 'string' ? data.text : '',
         attachments: Array.isArray(data.attachments) ? (data.attachments as AttachmentRecord[]) : [],
+        ...(typeof data.fix_round === 'number' && data.fix_round > 0 ? { fixRound: data.fix_round } : {}),
       };
       if (view.items.some((item) => item.type === 'user' && item.turnId === prompt.turnId && prompt.turnId)) break;
       if (view.queue.some((queued) => queued.turnId === prompt.turnId && prompt.turnId)) break;
@@ -314,6 +353,11 @@ function applyOne(view: SessionView, event: StreamEvent, now: number): void {
       const author = typeof data.member_id === 'string' ? data.member_id : '';
       if (!author) break;
       closeStreams(view, now);
+      if (data.verdict === 'pass' || data.verdict === 'changes') {
+        const index = lastIndexWhere(view.items, (item) => item.type === 'user' || (item.type === 'assistant' && item.author === author));
+        const item = view.items[index];
+        if (item?.type === 'assistant') view.items[index] = { ...item, verdict: data.verdict };
+      }
       if (data.status === 'failed' || data.status === 'skipped') {
         const { authorName } = authorOf(author, data.name, view);
         view.items.push({
@@ -327,6 +371,9 @@ function applyOne(view: SessionView, event: StreamEvent, now: number): void {
       }
       break;
     }
+    case 'discussion':
+      applyDiscussion(view, data as unknown as DiscussionEvent, now);
+      break;
     case 'context_compacted':
       view.items.push({ type: 'compaction', key: key(view), text: typeof data.summary === 'string' ? data.summary : '' });
       break;
@@ -367,6 +414,68 @@ function applyOne(view: SessionView, event: StreamEvent, now: number): void {
       break;
     default:
       break;
+  }
+}
+
+/** One step of a discussion, folded into its item. */
+function applyDiscussion(view: SessionView, event: DiscussionEvent, now: number): void {
+  if (event.type === 'start') {
+    closeStreams(view, now);
+    view.items.push({
+      type: 'discussion',
+      key: key(view),
+      turnId: event.turn_id,
+      rounds: event.rounds ?? 1,
+      seats: Array.isArray(event.members) ? event.members : [],
+      statements: [],
+      conclusion: '',
+      status: 'running',
+    });
+    return;
+  }
+  const index = lastIndexWhere(view.items, (item) => item.type === 'discussion' && item.turnId === event.turn_id);
+  if (index < 0) return;
+  const table = view.items[index] as Discussion;
+  const change = (patch: Partial<Discussion>) => {
+    view.items[index] = { ...table, ...patch };
+  };
+  const say = (patch: (said: DiscussionStatement) => Partial<DiscussionStatement>) =>
+    change({
+      statements: table.statements.map((said) => (said.round === event.round && said.member_id === event.member_id ? { ...said, ...patch(said) } : said)),
+    });
+  switch (event.type) {
+    case 'round': {
+      const round = event.round ?? 1;
+      if (table.statements.some((said) => said.round === round)) return;
+      const opening = table.seats.map((seat): DiscussionStatement => ({ round, member_id: seat.id, name: seat.name, text: '', status: 'speaking' }));
+      change({ statements: [...table.statements, ...opening] });
+      return;
+    }
+    case 'text':
+      say((said) => ({ text: said.text + (event.text ?? ''), activity: undefined }));
+      return;
+    case 'activity':
+      say(() => ({ text: '', activity: event.activity }));
+      return;
+    case 'done':
+      say((said) => ({
+        status: event.status === 'failed' || event.status === 'skipped' ? event.status : 'done',
+        text: event.text ?? said.text,
+        error: event.error,
+        activity: undefined,
+      }));
+      return;
+    case 'concluding':
+      change({ status: 'concluding' });
+      return;
+    case 'conclusion':
+      change({ status: 'concluding', conclusion: table.conclusion + (event.text ?? '') });
+      return;
+    case 'end':
+      change({ status: discussionStatus(event.status), conclusion: event.conclusion ?? table.conclusion });
+      return;
+    default:
+      return;
   }
 }
 

@@ -1,5 +1,7 @@
 // Keyboard shortcuts. One table feeds the global handler, the shortcut
 // list (Ctrl+/) and the command palette, so what is shown is what works.
+// On macOS Cmd stands in for Ctrl.
+import { isMac } from './platform';
 
 export type ShortcutId =
   | 'palette'
@@ -14,9 +16,12 @@ export type ShortcutId =
   | 'previousSession'
   | 'nextSession'
   | 'focusComposer'
+  | 'discuss'
+  | 'find'
+  | 'toggleSidebar'
   | 'quit';
 
-export const SHORTCUTS: Record<ShortcutId, string> = {
+const SPECS: Record<ShortcutId, string> = {
   palette: 'Ctrl+K',
   newSession: 'Ctrl+N',
   settings: 'Ctrl+,',
@@ -29,8 +34,28 @@ export const SHORTCUTS: Record<ShortcutId, string> = {
   previousSession: 'Alt+Up',
   nextSession: 'Alt+Down',
   focusComposer: 'Ctrl+L',
+  discuss: 'Ctrl+Shift+D',
+  find: 'Ctrl+F',
+  toggleSidebar: 'Ctrl+B',
   quit: 'Ctrl+Q',
 };
+
+/** Cmd+` switches windows on macOS, so this one keeps Ctrl there. */
+const ALWAYS_CTRL: ReadonlySet<string> = new Set([SPECS.terminal]);
+
+/** A shortcut as this system writes it: "Ctrl+Shift+D", or "⇧⌘D" on macOS. */
+export function shown(spec: string, mac = isMac): string {
+  if (!mac) return spec;
+  const parts = spec.split('+');
+  const key = parts.pop() ?? '';
+  const mods = new Set(parts);
+  const command = mods.has('Ctrl') ? (ALWAYS_CTRL.has(spec) ? '⌃' : '⌘') : '';
+  const names: Record<string, string> = { Up: '↑', Down: '↓', Esc: 'esc', Enter: '⏎', Tab: '⇥' };
+  return `${mods.has('Alt') ? '⌥' : ''}${mods.has('Shift') ? '⇧' : ''}${command}${names[key] ?? key}`;
+}
+
+/** What the window shows next to a command. */
+export const SHORTCUTS = Object.fromEntries(Object.entries(SPECS).map(([id, spec]) => [id, shown(spec)])) as Record<ShortcutId, string>;
 
 /** Shortcuts that still work while a terminal has the keyboard; the rest go to the shell. */
 const IN_TERMINAL: ReadonlySet<ShortcutId> = new Set(['settings', 'members', 'changes', 'terminal', 'inspector']);
@@ -90,9 +115,11 @@ export function parseCombo(spec: string): Combo {
   return { ctrl: mods.has('ctrl'), shift: mods.has('shift'), alt: mods.has('alt'), key: NAMES[lower] ?? lower };
 }
 
-export function matches(event: KeyLike, spec: string): boolean {
+export function matches(event: KeyLike, spec: string, mac = isMac): boolean {
   const combo = parseCombo(spec);
-  if (event.ctrlKey !== combo.ctrl || event.shiftKey !== combo.shift || event.altKey !== combo.alt || event.metaKey) return false;
+  const command = mac && !ALWAYS_CTRL.has(spec);
+  if ((command ? event.metaKey : event.ctrlKey) !== combo.ctrl || event.shiftKey !== combo.shift || event.altKey !== combo.alt) return false;
+  if (command ? event.ctrlKey : event.metaKey) return false;
   const key = event.key.toLowerCase();
   if (key === combo.key) return true;
   if (/^[a-z]$/.test(combo.key)) return event.code === `Key${combo.key.toUpperCase()}`;
@@ -103,7 +130,7 @@ export function matches(event: KeyLike, spec: string): boolean {
 
 /** The shortcut an event triggers, if any. */
 export function shortcutFor(event: KeyLike, inTerminal = false): ShortcutId | null {
-  for (const [id, spec] of Object.entries(SHORTCUTS) as [ShortcutId, string][]) {
+  for (const [id, spec] of Object.entries(SPECS) as [ShortcutId, string][]) {
     if (inTerminal && !IN_TERMINAL.has(id)) continue;
     if (matches(event, spec)) return id;
   }

@@ -1,11 +1,13 @@
-import { ChevronDown, Cpu, Eye, Layers, MessageCircle, PenLine, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Bookmark, ChevronDown, Cpu, Eye, Layers, MessageCircle, MessagesSquare, PenLine, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import type { SavedMember } from '../../../shared/ipc';
 import { MODES, type MemberPermission, type Mode, type SessionMember } from '../../../shared/protocol';
 import { formatTokens } from '../../lib/format';
 import { memberNameProblem, NAME_LIMIT } from '../../lib/members';
+import { ROLES } from '../../lib/seats';
 import type { SessionView } from '../../state/events';
 import { useT } from '../../state/hooks';
-import { addMember, removeMember, setMode, setModel, skipMember, toast, updateMember, useStore } from '../../state/store';
+import { addMember, forgetMember, openTable, removeMember, saveMember, setMode, setModel, skipMember, toast, updateMember, useStore } from '../../state/store';
 import { askConfirm, useUi } from '../../state/ui';
 import { MenuItem, Popover } from '../common/Popover';
 import { Switch } from '../common/Switch';
@@ -20,12 +22,43 @@ const PERMISSIONS: { id: MemberPermission; icon: typeof Eye }[] = [
   { id: 'write', icon: PenLine },
 ];
 
-/** Roles to start from: a name, what the member is, and what it may do. */
-const ROLES: { id: 'reviewer' | 'tester' | 'architect'; permission: MemberPermission }[] = [
-  { id: 'reviewer', permission: 'read' },
-  { id: 'tester', permission: 'read' },
-  { id: 'architect', permission: 'chat' },
-];
+/** When a member speaks: after every turn, only about changes, or only when named. */
+type When = 'always' | 'review' | 'named';
+const WHEN: Record<When, { join: boolean; review: boolean }> = {
+  always: { join: true, review: false },
+  review: { join: true, review: true },
+  named: { join: false, review: false },
+};
+
+function whenOf(member: { join: boolean; review?: boolean }): When {
+  return !member.join ? 'named' : member.review ? 'review' : 'always';
+}
+
+function WhenChoice({ value, onChange, disabled }: { value: When; onChange: (value: When) => void; disabled?: boolean }) {
+  const t = useT();
+  return (
+    <div>
+      <div className="grid grid-cols-3 gap-1 rounded-lg bg-subtle p-0.5" role="radiogroup" aria-label={t('members.when')}>
+        {(['always', 'review', 'named'] as const).map((id) => (
+          <button
+            key={id}
+            type="button"
+            role="radio"
+            aria-checked={value === id}
+            disabled={disabled}
+            title={t(`members.when.${id}.hint`)}
+            data-testid={`member-when-${id}`}
+            onClick={() => value !== id && onChange(id)}
+            className={`truncate rounded-md px-1.5 py-1 text-xs ${value === id ? 'bg-elevated font-medium text-fg shadow-card' : 'text-muted hover:text-fg'}`}
+          >
+            {t(`members.when.${id}`)}
+          </button>
+        ))}
+      </div>
+      <div className="mt-1 px-0.5 text-xs text-faint">{t(`members.when.${value}.hint`)}</div>
+    </div>
+  );
+}
 
 /** A small button that opens a menu under it; the menu gets a way to close itself. */
 function Chip({
@@ -188,7 +221,7 @@ function MemberForm({
   const [profile, setProfile] = useState(member?.profile ?? defaultProfile);
   const [permission, setPermission] = useState<MemberPermission>(member?.permission ?? 'read');
   const [persona, setPersona] = useState(member?.persona ?? '');
-  const [join, setJoin] = useState(member?.join ?? true);
+  const [when, setWhen] = useState<When>(member ? whenOf(member) : 'always');
   const [touched, setTouched] = useState(false);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -211,6 +244,7 @@ function MemberForm({
     if (!name.trim() || filled) setName(memberNameProblem(roleName, others) === 'members.nameTaken' ? `${roleName}2` : roleName);
     setPersona(t(`members.role.${role.id}.persona`));
     setPermission(role.permission);
+    if (role.id === 'reviewer') setWhen('review');
   };
 
   const submit = async () => {
@@ -222,7 +256,7 @@ function MemberForm({
     }
     setSaving(true);
     setError('');
-    const input = { name: name.trim(), profile, permission, persona: persona.trim(), join };
+    const input = { name: name.trim(), profile, permission, persona: persona.trim(), ...WHEN[when] };
     const failure = member ? await updateMember(member.id, input) : await addMember(input);
     setSaving(false);
     if (failure) setError(failure);
@@ -313,13 +347,9 @@ function MemberForm({
           data-testid="member-persona"
         />
       </Field>
-      <div className="flex items-center gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="text-[13px]">{t('members.join')}</div>
-          <div className="text-xs text-faint">{t(join ? 'members.join.on' : 'members.join.off')}</div>
-        </div>
-        <Switch checked={join} onChange={setJoin} label={t('members.join')} testId="member-form-join" />
-      </div>
+      <Field label={t('members.when')}>
+        <WhenChoice value={when} onChange={setWhen} />
+      </Field>
       {error && (
         <div className="text-xs text-danger" data-testid="member-error">
           {error}
@@ -354,6 +384,7 @@ function MemberCard({
   const t = useT();
   const provider = useStore((state) => state.providers?.providers.find((item) => item.name === member.profile));
   const [switching, setSwitching] = useState(false);
+  const kept = useStore((state) => state.settings?.savedMembers.find((item) => item.name === member.name));
   const tokens = member.usage?.total ?? 0;
   const details: string[] = [];
   if (tokens > 0) details.push(t('thread.tokens', { count: formatTokens(tokens) }));
@@ -363,16 +394,25 @@ function MemberCard({
     if (failure) toast('error', failure);
   };
 
-  const toggleJoin = async (join: boolean) => {
+  const when = whenOf(member);
+  const changeWhen = async (next: When) => {
     setSwitching(true);
-    await updateMember(member.id, { join });
+    await change(WHEN[next]);
     setSwitching(false);
+  };
+  const keep = () => {
+    if (kept) {
+      void forgetMember(member.name);
+      return;
+    }
+    const { name, persona, profile, permission, join } = member;
+    void saveMember({ name, persona, profile, permission, join, review: !!member.review, autofix: !!member.autofix, auto: false }).then(() => toast('info', t('members.savedToast', { name })));
   };
 
   return (
     <div
       className={`group rounded-xl border bg-elevated px-3 pt-2.5 pb-2 transition-shadow ${status === 'speaking' ? 'member-ring border-transparent' : 'border-line'}`}
-      style={{ ['--hue' as string]: memberHue(member.id) }}
+      style={{ ['--hue' as string]: memberHue(member.name) }}
       data-testid="member-card"
       data-member={member.name}
       data-status={status ?? 'idle'}
@@ -396,7 +436,18 @@ function MemberCard({
             </div>
           )}
         </div>
-        <div className="flex shrink-0 items-center opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+        <div className={`flex shrink-0 items-center transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 ${kept ? '' : 'opacity-0'}`}>
+          <button
+            type="button"
+            title={t(kept ? 'members.forget' : 'members.save')}
+            aria-label={t(kept ? 'members.forget' : 'members.save')}
+            aria-pressed={!!kept}
+            data-testid="member-keep"
+            onClick={keep}
+            className={`inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-hover ${kept ? 'text-accent' : 'text-muted hover:text-fg'}`}
+          >
+            <Bookmark size={13} fill={kept ? 'currentColor' : 'none'} />
+          </button>
           <button
             type="button"
             title={t('members.edit')}
@@ -443,13 +494,63 @@ function MemberCard({
           </button>
         </div>
       )}
-      <div className="mt-2 flex items-center gap-2 border-t border-line pt-2">
-        <div className="min-w-0 flex-1 truncate text-xs text-muted">
-          <span className="text-fg/80">{t('members.join')}</span>
-          <span className="text-faint"> · {t(member.join ? 'members.join.on' : 'members.join.off')}</span>
-        </div>
-        <Switch checked={member.join} onChange={(join) => void toggleJoin(join)} label={t('members.join')} disabled={switching} testId="member-join" />
+      <div className="mt-2 border-t border-line pt-2">
+        <WhenChoice value={when} onChange={(next) => void changeWhen(next)} disabled={switching} />
+        {when === 'review' && (
+          <div className="fade-in mt-2 flex items-center gap-2" title={t('members.autofix.hint')}>
+            <span className="min-w-0 flex-1 truncate text-xs text-muted">
+              {t('members.autofix')}
+              <span className="text-faint"> · {t('members.autofix.hint')}</span>
+            </span>
+            <Switch checked={!!member.autofix} onChange={(autofix) => void change({ autofix })} label={t('members.autofix')} testId="member-autofix" />
+          </div>
+        )}
       </div>
+    </div>
+  );
+}
+
+/** A member kept for later: one click brings it in, and it may join every new conversation. */
+function KeptMember({ member, disabled }: { member: SavedMember; disabled: boolean }) {
+  const t = useT();
+  const model = useStore((state) => state.providers?.providers.find((item) => item.name === member.profile)?.model);
+  const join = async () => {
+    const { auto: _auto, ...input } = member;
+    const failure = await addMember(input);
+    if (failure) toast('error', failure);
+  };
+  return (
+    <div className="group flex items-center gap-2 rounded-lg px-1.5 py-1.5 hover:bg-hover/60" data-testid="kept-member" data-member={member.name}>
+      <MemberAvatar id={`new:${member.name}`} name={member.name} size={24} />
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-[13px]">{member.name}</div>
+        <div className="truncate text-[11px] text-faint">{model ?? member.profile}</div>
+      </div>
+      <span className="flex items-center gap-1.5 text-[11px] text-faint" title={t('members.auto')}>
+        <span className="opacity-0 transition-opacity group-hover:opacity-100">{t('members.auto')}</span>
+        <Switch checked={member.auto} onChange={(auto) => void saveMember({ ...member, auto })} label={t('members.auto')} testId="kept-auto" />
+      </span>
+      <button
+        type="button"
+        disabled={disabled}
+        title={t('members.inviteSaved', { name: member.name })}
+        aria-label={t('members.inviteSaved', { name: member.name })}
+        data-testid="kept-invite"
+        onClick={() => void join()}
+        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted hover:bg-hover hover:text-fg disabled:opacity-40"
+      >
+        <Plus size={14} />
+      </button>
+      <button
+        type="button"
+        title={t('members.forget')}
+        aria-label={t('members.forget')}
+        data-testid="kept-forget"
+        onClick={() => void forgetMember(member.name)}
+        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-faint opacity-0 group-hover:opacity-100 hover:bg-hover hover:text-danger"
+      >
+        <X size={13} />
+      </button>
     </div>
   );
 }
@@ -470,6 +571,8 @@ export function MembersPanel({ view }: { view: SessionView | null }) {
   const mainModel = view?.summary.model || providers?.find((item) => item.name === profile)?.model || profile;
   const mainBusy = !!view && (view.running.length > 0 || view.summary.running) && !speaker && queue.length === 0;
   const canAdd = !!view || !!draft?.workspace;
+  const saved = useStore((state) => state.settings?.savedMembers);
+  const absent = (saved ?? []).filter((member) => !members.some((item) => item.name.toLowerCase() === member.name.toLowerCase()));
 
   // The palette's "Invite a member" opens the form here.
   useEffect(() => {
@@ -530,6 +633,24 @@ export function MembersPanel({ view }: { view: SessionView | null }) {
             <Plus size={14} />
             {members.length >= 8 ? t('members.full') : t('members.add')}
           </button>
+        )}
+        <button
+          type="button"
+          disabled={!canAdd}
+          data-testid="members-discuss"
+          onClick={() => openTable()}
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-accent-soft px-3 py-2.5 text-[13px] font-medium text-accent hover:brightness-97 disabled:opacity-50"
+        >
+          <MessagesSquare size={14} />
+          {t('members.discuss')}
+        </button>
+        {absent.length > 0 && (
+          <div className="pt-1.5">
+            <div className="px-1.5 pb-1 text-xs text-muted">{t('members.saved')}</div>
+            {absent.map((member) => (
+              <KeptMember key={member.name} member={member} disabled={!canAdd || members.length >= 8} />
+            ))}
+          </div>
         )}
         {members.length > 0 && <p className="px-0.5 pt-1 text-xs leading-[1.6] text-faint">{t('members.mentionHint')}</p>}
       </div>

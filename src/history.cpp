@@ -95,6 +95,66 @@ J *history_list(const App &app,const char *workspace){
         if(!strcmp(sget(record.get(),"workspace"),wanted))add(entries.get(),record.release());
     return entries.release();
 }
+namespace {
+std::string lower_ascii(std::string_view text){
+    std::string out(text);
+    for(char &c:out)if(c>='A'&&c<='Z')c=static_cast<char>(c-'A'+'a');
+    return out;
+}
+// One line around the match at `at`, cut between characters.
+std::string snippet_around(const std::string &text,size_t at,size_t length){
+    constexpr size_t before=48,after=120;
+    size_t start=at>before?at-before:0,end=std::min(text.size(),at+length+after);
+    const auto inside=[&](size_t i){return i<text.size()&&(static_cast<unsigned char>(text[i])&0xc0)==0x80;};
+    while(start>0&&inside(start))start--;
+    while(inside(end))end++;
+    std::string out=start?"…":"";
+    for(size_t i=start;i<end;i++){
+        const char c=text[i];
+        if(static_cast<unsigned char>(c)>=32)out+=c;
+        else if(!out.empty()&&out.back()!=' ')out+=' ';
+    }
+    return out+(end<text.size()?"…":"");
+}
+}
+J *history_search(const App &app,std::string_view query,size_t limit){
+    J *hits=arr();
+    const std::string wanted=lower_ascii(query);
+    if(wanted.empty())return hits;
+    // The files are large: look for the words as JSON writes them first, and
+    // parse only the conversations that have them.
+    JsonPtr quoted(str(wanted.c_str()));
+    std::string needle=json_object_to_json_string_ext(quoted.get(),JSON_C_TO_STRING_PLAIN);
+    needle=needle.substr(1,needle.size()-2);
+    for(auto &record:all_metadata(app)){
+        if(alen(hits)>=limit)break;
+        const std::string id=sget(record.get(),"id");
+        size_t size=0;
+        std::unique_ptr<char,decltype(&free)> bytes(read_bytes(path(app,id,".data.json").c_str(),history_limit,&size),free);
+        if(!bytes||lower_ascii({bytes.get(),size}).find(needle)==std::string::npos)continue;
+        bytes.reset();
+        JsonPtr document(history_read(app,id));
+        J *messages=get(document.get(),"transcript");
+        for(size_t i=0;i<alen(messages);i++){
+            J *message=at(messages,i);
+            const std::string_view role=sget(message,"role");
+            std::string text;
+            if(role=="user")text=*sget(message,"_member")?member_note_text(message):user_message_text(message);
+            else if(role=="assistant")text=sget(message,"content");
+            const size_t found=lower_ascii(text).find(wanted);
+            if(found==std::string::npos)continue;
+            J *hit=obj();
+            put(hit,"id",str(id.c_str()));
+            put(hit,"title",str(sget(record.get(),"title")));
+            put(hit,"workspace",str(sget(record.get(),"workspace")));
+            put(hit,"updated",json_object_new_double(json_object_get_double(get(record.get(),"updated"))));
+            put(hit,"snippet",str(snippet_around(text,found,wanted.size()).c_str()));
+            add(hits,hit);
+            break;
+        }
+    }
+    return hits;
+}
 J *history_meta(const App &app,const std::string &id){
     if(!valid_id(id))return nullptr;
     auto record=read(path(app,id,".meta.json"),metadata_limit);

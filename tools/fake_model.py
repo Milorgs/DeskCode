@@ -11,6 +11,8 @@
 - 带 "recall" 时复述它看到的第一条需求和需求条数，用来确认换模型后上下文还在；
 - 成员（系统提示里写着受邀加入对话的 AI 成员）以「名称：……」作答；对话里最后一条
   需求带 "member-read" 时先读一次 README.md，用来测试成员的只读工具；
+- 审核改动的成员给出结论：需求带 "review-fix" 时第一次「需要修改」，主 AI 按意见新建
+  notes.md 之后「通过」；其他情况直接「通过」；
 - 最后一条需求带 "fail-once" 时，同一条需求第一次返回 HTTP 403，之后正常回答，用来测试重试；
 - 其他情况流式返回一段固定文字，用来测试流式显示、用时与词元统计。
 
@@ -56,6 +58,10 @@ def member_reply(messages):
         task = " ".join(part.get("text", "") for part in task if isinstance(part, dict))
     current = task[max(task.rfind("[用户] "), task.rfind("[User] "), 0):]
     answered = bool(messages) and messages[-1].get("role") == "tool"
+    if "「结论：通过」" in system or "“Verdict: pass”" in system:
+        if "review-fix" in task and "审核意见修改" not in task:
+            return "结论：需要修改\n\n1. `demo.py` 没有说明怎么用，补一份 notes.md。", None, None, 0.03
+        return "结论：通过\n\n看过了，没有问题。", None, None, 0.03
     if "member-read" in current:
         if not answered:
             return None, [call("call_m1", "read_file", {"path": "README.md"})], None, 0.03
@@ -122,6 +128,10 @@ def legacy_reply(messages):
         return None, {"id": "call_2", "type": "function",
                       "function": {"name": "write_file", "arguments": json.dumps(
                           {"path": "demo.py", "content": content, "expected_sha256": None}, ensure_ascii=False)}}
+    if "审核意见修改" in text and not answered:
+        return None, {"id": "call_3", "type": "function",
+                      "function": {"name": "write_file", "arguments": json.dumps(
+                          {"path": "notes.md", "content": "# 用法\n\ngreet(name)\n", "expected_sha256": None}, ensure_ascii=False)}}
     if answered:
         return "命令已执行，输出是 hi。", None
     if "markdown" in text:

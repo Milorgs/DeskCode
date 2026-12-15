@@ -20,14 +20,14 @@ export function ModeMenu({ mode, onChange }: { mode: Mode; onChange: (mode: Mode
   const style = MODE_STYLE[mode];
   const Icon = style.icon;
   return (
-    <div className="relative">
+    <div className="relative shrink-0" data-tour="mode">
       <button
         type="button"
         data-testid="mode-pill"
         data-mode={mode}
         title={`${t(`mode.${mode}.hint`)} · ${t('mode.cycle')}`}
         onClick={() => setOpen(!open)}
-        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12.5px] font-medium ${style.tone}`}
+        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12.5px] font-medium whitespace-nowrap ${style.tone}`}
       >
         <Icon size={13} />
         {t(`mode.${mode}`)}

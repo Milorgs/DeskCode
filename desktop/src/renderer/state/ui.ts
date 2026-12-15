@@ -2,6 +2,8 @@
 // rewind and confirmation dialogs, and the state of each terminal. Layout
 // choices are remembered between runs.
 import { create } from 'zustand';
+import { NARROW } from '../lib/media';
+import type { Seat } from '../lib/seats';
 
 export type DrawerTab = 'members' | 'changes' | 'terminal' | 'inspector';
 export const DRAWER_TABS: readonly DrawerTab[] = ['members', 'changes', 'terminal', 'inspector'];
@@ -42,13 +44,22 @@ export interface UiState {
   addingMember: boolean;
   /** By workspace. */
   terminals: Record<string, TerminalStatus>;
+  /** The next message opens a discussion between these; null: it goes to DeskCode. */
+  table: { seats: Seat[]; rounds: number } | null;
+  sidebarOpen: boolean;
+  /** In a narrow window: the sidebar lies over the conversation right now. */
+  sidebarOver: boolean;
+  /** The bar that finds text in the conversation. */
+  finding: boolean;
+  /** The guided tour is on screen. */
+  touring: boolean;
 }
 
 const PREFS_KEY = 'deskcode.layout';
 export const DRAWER_MIN = 320;
 export const DRAWER_DEFAULT = 520;
 
-type Prefs = Pick<UiState, 'drawerOpen' | 'drawerTab' | 'drawerWidth' | 'diffLayout' | 'changeSource'>;
+type Prefs = Pick<UiState, 'drawerOpen' | 'drawerTab' | 'drawerWidth' | 'diffLayout' | 'changeSource' | 'sidebarOpen'>;
 
 function loadPrefs(): Partial<Prefs> {
   try {
@@ -59,6 +70,7 @@ function loadPrefs(): Partial<Prefs> {
     if (typeof saved.drawerWidth === 'number' && saved.drawerWidth >= DRAWER_MIN && saved.drawerWidth < 4000) prefs.drawerWidth = saved.drawerWidth;
     if (saved.diffLayout === 'unified' || saved.diffLayout === 'split') prefs.diffLayout = saved.diffLayout;
     if (saved.changeSource === 'session' || saved.changeSource === 'git') prefs.changeSource = saved.changeSource;
+    if (typeof saved.sidebarOpen === 'boolean') prefs.sidebarOpen = saved.sidebarOpen;
     return prefs;
   } catch {
     return {};
@@ -78,11 +90,16 @@ export const useUi = create<UiState>(() => ({
   renaming: false,
   addingMember: false,
   terminals: {},
+  table: null,
+  sidebarOpen: true,
+  sidebarOver: false,
+  finding: false,
+  touring: false,
   ...loadPrefs(),
 }));
 
 useUi.subscribe((state, previous) => {
-  const keys: (keyof Prefs)[] = ['drawerOpen', 'drawerTab', 'drawerWidth', 'diffLayout', 'changeSource'];
+  const keys: (keyof Prefs)[] = ['drawerOpen', 'drawerTab', 'drawerWidth', 'diffLayout', 'changeSource', 'sidebarOpen'];
   if (keys.every((key) => state[key] === previous[key])) return;
   const prefs: Prefs = {
     drawerOpen: state.drawerOpen,
@@ -90,6 +107,7 @@ useUi.subscribe((state, previous) => {
     drawerWidth: state.drawerWidth,
     diffLayout: state.diffLayout,
     changeSource: state.changeSource,
+    sidebarOpen: state.sidebarOpen,
   };
   try {
     localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
@@ -112,12 +130,17 @@ export function toggleDrawer(tab?: DrawerTab): void {
   else set({ drawerOpen: true, drawerTab: tab });
 }
 
+export function toggleSidebar(): void {
+  if (window.innerWidth < NARROW) set((state) => ({ sidebarOver: !state.sidebarOver }));
+  else set((state) => ({ sidebarOpen: !state.sidebarOpen }));
+}
+
 export function closeDrawer(): void {
   set({ drawerOpen: false });
 }
 
 export function setDrawerWidth(width: number): void {
-  const max = Math.max(DRAWER_MIN, window.innerWidth - 520);
+  const max = Math.max(DRAWER_MIN, window.innerWidth - 480);
   set({ drawerWidth: Math.round(Math.min(max, Math.max(DRAWER_MIN, width))) });
 }
 

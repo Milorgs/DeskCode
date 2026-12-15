@@ -11,8 +11,10 @@ import { CommandPalette } from './components/palette/CommandPalette';
 import { SettingsDialog } from './components/settings/SettingsDialog';
 import { Sidebar } from './components/sidebar/Sidebar';
 import { NoWorkspace, StartHero, StartSuggestions } from './components/start/StartScreen';
+import { FindBar } from './components/thread/FindBar';
 import { SessionHeader } from './components/thread/SessionHeader';
 import { Thread } from './components/thread/Thread';
+import { Tour, useFirstTour } from './components/tour/Tour';
 import { inTerminal, modalOpen } from './lib/dom';
 import { shortcutFor, type ShortcutId } from './lib/shortcuts';
 import { useT } from './state/hooks';
@@ -22,12 +24,13 @@ import {
   dismissToast,
   focusComposer,
   needsModel,
+  openTable,
   quitApp,
   selectAdjacentSession,
   startDraft,
   useStore,
 } from './state/store';
-import { openPalette, toggleDrawer, useUi } from './state/ui';
+import { openPalette, toggleDrawer, toggleSidebar, useUi } from './state/ui';
 
 function Toasts() {
   const toasts = useStore((state) => state.toasts);
@@ -59,6 +62,8 @@ function Main() {
   const workspace = useStore(activeWorkspace);
   const ready = useStore((state) => state.daemon.state === 'ready');
   const firstRun = useStore(needsModel);
+  const configured = useStore((state) => (state.providers?.providers.length ?? 0) > 0);
+  useFirstTour(ready && configured && !view && !!draft);
   if (!ready) return <DaemonScreen />;
   if (firstRun) return <Onboarding />;
   if (!view && !draft) return <NoWorkspace />;
@@ -66,10 +71,17 @@ function Main() {
   // ready-made requests; once sent it moves to the bottom. The composer keeps
   // its place among the children, so it is the same one either way.
   return (
-    <div className="flex min-w-0 flex-1">
-      <div className="flex min-w-0 flex-1 flex-col">
+    <div className="relative flex min-w-0 flex-1">
+      <div className="relative flex min-w-0 flex-1 flex-col">
         <SessionHeader view={view} />
-        {view ? <Thread view={view} /> : <StartHero workspace={draft!.workspace} />}
+        {view ? (
+          <div className="relative flex min-h-0 flex-1 flex-col">
+            <FindBar revision={view.items} />
+            <Thread view={view} />
+          </div>
+        ) : (
+          <StartHero workspace={draft!.workspace} />
+        )}
         {view?.closed && <div className="pb-2 text-center text-xs text-faint">{t('session.closed')}</div>}
         <Composer hero={!view} />
         {!view && <StartSuggestions />}
@@ -118,6 +130,15 @@ function runShortcut(id: ShortcutId): void {
     case 'focusComposer':
       focusComposer();
       break;
+    case 'discuss':
+      openTable(true);
+      break;
+    case 'find':
+      if (activeView(useStore.getState())) useUi.setState({ finding: true });
+      break;
+    case 'toggleSidebar':
+      toggleSidebar();
+      break;
     case 'quit':
       quitApp();
       break;
@@ -152,6 +173,7 @@ export function App() {
       <ConfirmDialog />
       <ShortcutsDialog />
       <CommandPalette />
+      <Tour />
       <Toasts />
     </div>
   );

@@ -19,6 +19,10 @@ constexpr size_t GUIDE_BYTES=12000;
 // window gets a bounded transcript.
 constexpr size_t TRANSCRIPT_BYTES=120000;
 constexpr int TOOL_CALLS_PER_STEP=12;
+// How often a member is told that a tool call cannot be carried out. Models
+// that read a conversation full of tool calls tend to make one themselves,
+// offered or not.
+constexpr int TOOL_CORRECTIONS=2;
 
 size_t utf8_chars(std::string_view text){
     size_t count=0;
@@ -345,7 +349,8 @@ MemberReply MemberRun::run(){
     const int max_steps=permission=="chat"?1:permission=="read"?12:24;
     std::vector<std::string> used;
     std::string last_text;
-    for(int step=1;step<=max_steps&&!app_cancelled(&sub);++step){
+    int corrections=0;
+    for(int step=1;step<=max_steps+corrections&&!app_cancelled(&sub);++step){
         JsonPtr shortened(context(&sub,tools));
         if(!shortened){out.error=*sub.error?sub.error:tr("成员的上下文超出了它所用模型的窗口。");break;}
         JsonPtr history(arr());
@@ -363,20 +368,31 @@ MemberReply MemberRun::run(){
         if(!text.empty())last_text=text;
         J *calls=get(reply.get(),"tool_calls");
         if(!alen(calls))break;
-        if(permission=="chat"||alen(calls)>TOOL_CALLS_PER_STEP){
-            out.error=tr("成员的工具调用无效，本轮发言结束。");
-            break;
-        }
+        const char *wrong=nullptr;
         std::vector<JsonPtr> arguments;
-        for(size_t i=0;i<alen(calls);i++){
+        if(permission=="chat"){
+            // What it wrote beside the call is its answer.
+            if(!text.empty())break;
+            wrong=tr("这里不能使用工具，请直接用文字回答。");
+        }else if(alen(calls)>TOOL_CALLS_PER_STEP)wrong=tr("一次调用的工具太多。请分几次调用，或直接用文字回答。");
+        else for(size_t i=0;i<alen(calls);i++){
             J *fn=get(at(calls,i),"function");
             JsonPtr parsed(parse_tool_arguments(sget(fn,"arguments")));
-            if(!*sget(at(calls,i),"id")||!*sget(fn,"name")||!parsed){arguments.clear();break;}
+            if(!*sget(at(calls,i),"id")||!*sget(fn,"name")||!parsed){wrong=tr("刚才的工具调用格式无效。请重新调用，或直接用文字回答。");break;}
             arguments.push_back(std::move(parsed));
         }
-        if(arguments.size()!=alen(calls)){
-            out.error=tr("成员的工具调用无效，本轮发言结束。");
-            break;
+        if(wrong){
+            if(++corrections>TOOL_CORRECTIONS){
+                if(last_text.empty())out.error=tr("成员的工具调用无效，本轮发言结束。");
+                break;
+            }
+            // The call itself stays out of the history: providers refuse one
+            // that nobody answered, or that no offered tool matches.
+            J *note=obj();
+            put(note,"role",str("user"));
+            put(note,"content",str(wrong));
+            add(sub.messages,note);
+            continue;
         }
         add(sub.messages,reply.release());
         for(size_t i=0;i<alen(calls)&&!app_cancelled(&sub);i++){

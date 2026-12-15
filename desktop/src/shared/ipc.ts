@@ -130,6 +130,8 @@ export type TerminalEvent = { id: string; data: string } | { id: string; exit: n
 export interface PlatformInfo {
   os: string;
   home: string;
+  /** Where the engine keeps the model configurations, shared with the command line. */
+  configDir: string;
   /** Login name of the user running the app, for the greeting and the account corner; '' if unknown. */
   user: string;
   wayland: boolean;
@@ -200,8 +202,6 @@ export interface DeskApi {
   settings(): Promise<GuiSettings>;
   updateSettings(patch: SettingsPatch): Promise<GuiSettings>;
   pickWorkspace(): Promise<string | null>;
-  /** Asks for files to attach; absolute paths. */
-  pickFiles(workspace: string): Promise<string[]>;
   /** The path of a file dropped on the window; '' when it has none. */
   pathOf(file: File): string;
   openExternal(url: string): Promise<void>;
@@ -214,6 +214,7 @@ export interface DeskApi {
   /** The window was hidden (closed into the background) or shown again. */
   onWindowShown(listener: (shown: boolean) => void): () => void;
   relaunch(): Promise<void>;
+  onMenu(listener: (command: MenuCommand) => void): () => void;
   /** A newer copy was installed over the running one; a restart switches to it. */
   onUpdateReady(listener: (ready: boolean) => void): () => void;
   /** Asks GitHub for the latest release; only when the user wants to know. */
@@ -268,7 +269,6 @@ export const API_METHODS = [
   'settings',
   'updateSettings',
   'pickWorkspace',
-  'pickFiles',
   'openExternal',
   'copyText',
   'notify',
@@ -289,3 +289,7 @@ export const IPC_TERMINAL = 'desk:terminal';
 export const IPC_FOCUS = 'desk:focus';
 export const IPC_WINDOW = 'desk:window';
 export const IPC_UPDATE = 'desk:update';
+export const IPC_MENU = 'desk:menu';
+
+/** What the application menu (macOS) asks the page to do. */
+export type MenuCommand = 'settings' | 'newSession' | 'quit';

@@ -12,17 +12,17 @@ export function ModelMenu({ profile, model, disabled }: { profile: string; model
   const current = list.find((item) => item.name === profile);
   const label = model || current?.model || profile || '—';
   return (
-    <div className="relative">
+    <div className="relative min-w-0">
       <button
         type="button"
         data-testid="model-menu"
         disabled={disabled}
         title={t('model.title')}
         onClick={() => setOpen(!open)}
-        className="inline-flex h-7 max-w-52 items-center gap-1.5 rounded-full px-2.5 text-[12.5px] text-muted hover:bg-hover hover:text-fg disabled:hover:bg-transparent"
+        className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-full px-2.5 text-[12.5px] text-muted hover:bg-hover hover:text-fg disabled:hover:bg-transparent"
       >
         <Cpu size={13} className="shrink-0" />
-        <span className="truncate">{label}</span>
+        <span className="max-w-44 truncate">{label}</span>
         {list.length > 0 && <ChevronDown size={12} className="shrink-0 opacity-60" />}
       </button>
       <Popover open={open} onClose={() => setOpen(false)} className="w-80">
