@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cerrno>
 #include <cstring>
+#include <cctype>
 #include <cstdio>
 #include <mutex>
 #include <stdexcept>
@@ -459,4 +460,57 @@ std::string display_utf8(std::string_view text,size_t &used,bool final){
     }
     used=i;
     return shown;
+}
+
+bool sensitive_env(std::string_view key,std::string_view value){
+    // Indexed Git overrides are a single block; values can contain credentials.
+    if(key=="GIT_CONFIG_COUNT"||key.starts_with("GIT_CONFIG_VALUE_"))return true;
+    auto contains_ci=[](std::string_view hay,std::string_view needle){
+        if(hay.size()<needle.size())return false;
+        for(size_t i=0;i+needle.size()<=hay.size();i++){
+            bool ok=true;
+            for(size_t k=0;k<needle.size()&&ok;k++)
+                ok=std::toupper(static_cast<unsigned char>(hay[i+k]))==static_cast<unsigned char>(needle[k]);
+            if(ok)return true;
+        }
+        return false;
+    };
+    for(const char *marker:{"KEY","TOKEN","SECRET","PASSWORD","PASSWD","CREDENTIAL","COOKIE"})
+        if(contains_ci(key,marker))return true;
+    // Personal access tokens are commonly named GH_PAT, ADO_PAT and the like.
+    if(key.size()>4&&contains_ci(key.substr(key.size()-4),"_PAT"))return true;
+    // Proxy settings stay: without them an authenticated proxy blocks every
+    // network command.
+    if(key.size()>=5&&contains_ci(key.substr(key.size()-5),"PROXY"))return false;
+    // Connection strings such as DATABASE_URL=postgres://user:pw@host carry the
+    // password in the value.
+    const size_t scheme=value.find("://");
+    if(scheme!=std::string_view::npos){
+        std::string_view authority=value.substr(scheme+3);
+        authority=authority.substr(0,authority.find_first_of("/?#"));
+        const size_t at=authority.rfind('@');
+        if(at!=std::string_view::npos&&authority.substr(0,at).find(':')!=std::string_view::npos)return true;
+    }
+    return false;
+}
+
+J *denied_result(App *a,const char *refusal){
+    // Headless runs end up here when approval was needed but nobody could be
+    // asked; saying the user refused would mislead the model and scripts.
+    J *r=err(a&&a->approval_unavailable?tr("需要批准，但当前没有可交互的终端，操作未执行。"):refusal);
+    put(r,"denied",json_object_new_boolean(1));
+    if(a&&!a->approval_feedback.empty()){
+        // The user's reason goes to the model as written; the turn continues.
+        put(r,"user_feedback",str(a->approval_feedback.c_str()));
+        a->approval_feedback.clear();
+    }
+    return r;
+}
+
+J *json_number(double value){
+    // json-c prints doubles with 17 significant digits (2.8999999999999999);
+    // ten keep every real digit of a cost or a rounded duration.
+    char text[40];
+    snprintf(text,sizeof text,"%.10g",value);
+    return json_object_new_double_s(value,text);
 }

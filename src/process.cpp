@@ -54,6 +54,7 @@ bool env_truthy(const char *name){
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <dirent.h>
 #ifndef __NR_landlock_create_ruleset
 #define __NR_landlock_create_ruleset 444
 #define __NR_landlock_add_rule 445
@@ -68,6 +69,55 @@ struct DeskLandlockPathBeneath {
     int32_t parent_fd;
 } __attribute__((packed));
 
+// Paths the Landlock ruleset grants, worked out before fork: the child may only
+// open files and make syscalls, since another thread could hold the allocator
+// lock at the moment of fork.
+struct LandlockPlan {
+    std::vector<std::string> readable;
+    std::vector<std::string> writable;
+    std::vector<std::string> optional_writable;
+};
+
+// Read access for the whole filesystem except `hidden` (DeskCode's own config
+// with API keys and OAuth tokens): every sibling along the path down to it is
+// granted, the hidden directory itself is not. Symlinks are skipped; their
+// targets are reached through their real paths. Without a usable hidden path
+// the plan falls back to reading everything.
+std::vector<std::string> readable_roots_except(const char *hidden){
+    char real_hidden[PATH_MAX];
+    if(!hidden||!*hidden||!realpath(hidden,real_hidden)||!strcmp(real_hidden,"/"))return {"/"};
+    std::vector<std::string> roots;
+    std::string current="/";
+    std::string_view rest(real_hidden+1);
+    while(!rest.empty()){
+        const size_t slash=rest.find('/');
+        const std::string next(rest.substr(0,slash));
+        rest=slash==std::string_view::npos?std::string_view{}:rest.substr(slash+1);
+        DIR *dir=opendir(current.c_str());
+        if(!dir)return {"/"};
+        while(dirent *entry=readdir(dir)){
+            if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,"..")||next==entry->d_name)continue;
+            std::string child=current+(current.back()=='/'?"":"/")+entry->d_name;
+            struct stat st{};
+            if(lstat(child.c_str(),&st)!=0||S_ISLNK(st.st_mode))continue;
+            roots.push_back(std::move(child));
+        }
+        closedir(dir);
+        current+=(current.back()=='/'?"":"/")+next;
+    }
+    return roots;
+}
+
+LandlockPlan landlock_plan(const char *workspace_root,const char *config_dir){
+    LandlockPlan plan;
+    plan.readable=readable_roots_except(config_dir);
+    plan.writable={workspace_root,"/tmp"};
+    plan.optional_writable={"/var/tmp","/dev/null","/dev/zero","/dev/full","/dev/random","/dev/urandom","/dev/tty","/dev/pts"};
+    const std::string git_common=resolve_worktree_git_dir(workspace_root);
+    if(!git_common.empty())plan.optional_writable.push_back(git_common);
+    return plan;
+}
+
 int landlock_abi_version(){
     long v=syscall(__NR_landlock_create_ruleset,nullptr,0,1U);
     return v>0?static_cast<int>(v):0;
@@ -77,7 +127,8 @@ bool linux_seccomp_supported(){
     return prctl(PR_GET_SECCOMP,0,0,0,0)>=0||errno!=EINVAL;
 }
 
-bool apply_landlock_sandbox(const char *workspace_root){
+// Runs in the forked child: no allocation, only open, fstat and syscalls.
+bool apply_landlock_sandbox(const LandlockPlan &plan){
     const int abi=landlock_abi_version();
     if(abi<1)return false;
     constexpr uint64_t fs_exec=1ULL<<0;
@@ -97,7 +148,7 @@ bool apply_landlock_sandbox(const char *workspace_root){
 
     auto allow_path=[&](const char *p,uint64_t access,bool optional=false){
         int pfd=open(p,O_PATH|O_CLOEXEC);
-        if(pfd<0)return optional&&(errno==ENOENT||errno==ENOTDIR);
+        if(pfd<0)return optional;
         struct stat st{};
         bool added=false;
         if(fstat(pfd,&st)==0){
@@ -106,14 +157,16 @@ bool apply_landlock_sandbox(const char *workspace_root){
             added=mask&&syscall(__NR_landlock_add_rule,rfd,1,&rule,0U)==0;
         }
         close(pfd);
-        return added;
+        return added||optional;
     };
 
-    bool ready=allow_path("/",ro_tree)&&allow_path(workspace_root,handled)&&allow_path("/tmp",handled)&&allow_path("/var/tmp",handled,true);
-    const std::string git_common=resolve_worktree_git_dir(workspace_root);
-    if(!git_common.empty())ready=ready&&allow_path(git_common.c_str(),handled,true);
-    for(const char *dev:{"/dev/null","/dev/zero","/dev/full","/dev/random","/dev/urandom","/dev/tty","/dev/pts"})
-        ready=ready&&allow_path(dev,handled,true);
+    // Directory listings stay readable everywhere so `ls /` and path discovery
+    // keep working; file contents follow the readable roots.
+    bool ready=allow_path("/",fs_read_dir&handled);
+    // A root that vanished after planning is not a reason to refuse the command.
+    for(const auto &root:plan.readable)ready=ready&&allow_path(root.c_str(),ro_tree,plan.readable.size()>1);
+    for(const auto &root:plan.writable)ready=ready&&allow_path(root.c_str(),handled);
+    for(const auto &root:plan.optional_writable)ready=ready&&allow_path(root.c_str(),handled,true);
     const bool applied=ready&&prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)==0
         &&syscall(__NR_landlock_restrict_self,rfd,0U)==0;
     close(rfd);
@@ -151,7 +204,7 @@ std::string sbpl_escape(std::string_view s){
     for(char c:s){if(c=='\\'||c=='"')out+='\\';out+=c;}
     return out;
 }
-std::string build_seatbelt_profile(const char *workspace_root,bool fs_restrict,bool net_restrict){
+std::string build_seatbelt_profile(const char *workspace_root,const char *config_dir,bool fs_restrict,bool net_restrict){
     std::string prof="(version 1)\n(allow default)\n";
     if(fs_restrict){
         prof+="(deny file-write* (subpath \"/\"))\n(allow file-write*\n";
@@ -175,6 +228,16 @@ std::string build_seatbelt_profile(const char *workspace_root,bool fs_restrict,b
         allow_sub("/private/var/tmp");
         if(const char *td=env_value("TMPDIR");td&&*td)allow_sub(td);
         prof+="  (subpath \"/dev\"))\n";
+        // DeskCode's own config holds API keys and OAuth tokens; commands the
+        // model runs have no reason to read it.
+        if(config_dir&&*config_dir){
+            std::string hidden(config_dir);
+            while(hidden.size()>1&&hidden.back()=='/')hidden.pop_back();
+            prof+="(deny file-read* (subpath \""+sbpl_escape(hidden)+"\"))\n";
+            char real_buf[PATH_MAX];
+            if(realpath(hidden.c_str(),real_buf)&&hidden!=real_buf)
+                prof+="(deny file-read* (subpath \""+sbpl_escape(real_buf)+"\"))\n";
+        }
     }
     if(net_restrict){
         prof+="(deny network* (remote ip))\n";
@@ -218,21 +281,7 @@ extern char **environ;
 static bool private_variable(const char *entry){
     const char *equals=strchr(entry,'=');
     if(!equals)return true;
-    std::string_view key(entry,static_cast<size_t>(equals-entry));
-    auto contains_ci=[](std::string_view hay,std::string_view needle){
-        if(hay.size()<needle.size())return false;
-        for(size_t i=0;i<=hay.size()-needle.size();i++){
-            bool ok=true;
-            for(size_t k=0;k<needle.size();k++){
-                unsigned char c=static_cast<unsigned char>(hay[i+k]);
-                if(c>='a'&&c<='z')c=static_cast<unsigned char>(c-32);
-                if(c!=static_cast<unsigned char>(needle[k])){ok=false;break;}
-            }
-            if(ok)return true;
-        }
-        return false;
-    };
-    return contains_ci(key,"KEY")||contains_ci(key,"TOKEN")||contains_ci(key,"SECRET")||contains_ci(key,"PASSWORD");
+    return sensitive_env(std::string_view(entry,static_cast<size_t>(equals-entry)),equals+1);
 }
 namespace {
 // Start bash for `command` in its own process group with stdout and stderr in
@@ -263,8 +312,9 @@ pid_t spawn_command(App *a,const char *command,FILE *output,const char *&error){
 #ifdef __linux__
     const std::string sandbox_error=std::string(tr("无法启用 Landlock 沙箱，命令未执行。"))+'\n';
     const std::string net_error=std::string(tr("无法启用网络隔离沙箱，命令未执行。"))+'\n';
+    const LandlockPlan landlock=use_sandbox?landlock_plan(a->root,a->config_dir):LandlockPlan{};
 #elif defined(__APPLE__)
-    std::string seatbelt_profile=(use_sandbox||use_no_net)?build_seatbelt_profile(a->root,use_sandbox,use_no_net):std::string();
+    std::string seatbelt_profile=(use_sandbox||use_no_net)?build_seatbelt_profile(a->root,a->config_dir,use_sandbox,use_no_net):std::string();
 #endif
     pid_t child=fork();
     if(child<0){
@@ -280,7 +330,7 @@ pid_t spawn_command(App *a,const char *command,FILE *output,const char *&error){
         close(nullfd);
         if(fileno(output)>2)close(fileno(output));
 #ifdef __linux__
-        if(use_sandbox&&!apply_landlock_sandbox(a->root)){
+        if(use_sandbox&&!apply_landlock_sandbox(landlock)){
             const ssize_t written=write(STDERR_FILENO,sandbox_error.data(),sandbox_error.size());
             (void)written;
             _exit(126);
@@ -355,7 +405,7 @@ J *shell_state(BackgroundShell &shell){
     put(r,"running",json_object_new_boolean(!shell.finished));
     if(shell.finished)put(r,"exit_code",json_object_new_int(shell.exit_code));
     if(shell.killed)put(r,"killed",json_object_new_boolean(1));
-    put(r,"elapsed_seconds",json_object_new_double(static_cast<double>(static_cast<long long>((monotime()-shell.started)*10))/10));
+    put(r,"elapsed_seconds",json_number(static_cast<double>(static_cast<long long>((monotime()-shell.started)*10))/10));
     struct stat info{};
     off_t size=fstat(fileno(shell.output),&info)==0?info.st_size:shell.shown;
     off_t from=shell.shown;

@@ -525,9 +525,9 @@ private:
         // Secrets stay out of the server's environment, like shell commands.
         std::vector<std::string> keep;
         for(char **entry=environ;*entry;entry++){
-            std::string text=*entry,key=text.substr(0,text.find('='));
-            std::string upper=key;for(char &c:upper)c=static_cast<char>(toupper(static_cast<unsigned char>(c)));
-            if(upper.find("KEY")!=std::string::npos||upper.find("TOKEN")!=std::string::npos||upper.find("SECRET")!=std::string::npos||upper.find("PASSWORD")!=std::string::npos)continue;
+            std::string text=*entry;
+            const size_t equals=text.find('=');
+            if(equals==std::string::npos||sensitive_env(std::string_view(text).substr(0,equals),std::string_view(text).substr(equals+1)))continue;
             keep.push_back(std::move(text));
         }
         std::vector<char *> envp;

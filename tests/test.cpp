@@ -2,7 +2,11 @@
 #include "tasks.hpp"
 #include "mcp.hpp"
 #include "ui.hpp"
+#include "session_events.hpp"
 #include <curl/curl.h>
+#include <openssl/evp.h>
+#include <condition_variable>
+#include <mutex>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -20,6 +24,7 @@
 #include <functional>
 #include <filesystem>
 #include <thread>
+#include <tuple>
 #include <poll.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -27,7 +32,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
-static int checks=0;
+// Helper threads (fake servers, approvers) run CHECK too.
+static std::atomic<int> checks{0};
 static void cancel_command(int number){(void)number;interrupted=SIGINT;}
 #define CHECK(x) do{checks++;if(!(x)){fprintf(stderr,"FAIL %s:%d: %s\n",__FILE__,__LINE__,#x);exit(1);}}while(0)
 static char sandbox[PATH_MAX];
@@ -112,6 +118,19 @@ static void test_files(void){
     CHECK(get(r,"error"));
     json_object_put(r);
     json_object_put(v);
+    // Protected names match without case: on macOS ".GIT" is the .git folder.
+    for(const char *cased:{".GIT/hooks/pre-commit",".Env",".ENV.local",".SSH/id_ed25519",".Desk-Agent/hooks.json"}){
+        v=args(cased);
+        put(v,"content",str("#!/bin/sh\n"));
+        put(v,"expected_sha256",nullptr);
+        r=tool_call(&a,"write_file",v);
+        CHECK(get(r,"error")&&strstr(sget(r,"error"),"Git"));
+        json_object_put(r);
+        json_object_put(v);
+        char probe[PATH_MAX];
+        CHECK(!path_suffix(probe,a.root,(std::string("/")+cased).c_str()));
+        CHECK(access(probe,F_OK)!=0);
+    }
     char link[PATH_MAX];
     CHECK(!path_suffix(link,a.root,"/escape"));
     CHECK(!symlink("/etc",link));
@@ -481,6 +500,62 @@ static void test_process(void){
 }
 static void test_context_and_validation(void){
     App a=fresh();
+    CHECK(model_context_window(a.config)==200000);
+    J *large=obj();
+    put(large,"role",str("user"));
+    put(large,"content",str(std::string(250000,'a').c_str()));
+    add(a.messages,large);
+    JsonPtr fitted(context(&a,nullptr));
+    CHECK(fitted&&json_object_get_string_len(get(at(fitted.get(),0),"content"))==250000);
+    put(large,"content",str(std::string(1500000,'a').c_str()));
+    put(a.config,"reported_context_window",json_object_new_int(1000000));
+    fitted.reset(context(&a,nullptr));
+    CHECK(fitted&&json_object_get_string_len(get(at(fitted.get(),0),"content"))==1500000);
+    put(a.config,"context_window",json_object_new_int(70000));
+    CHECK(model_context_window(a.config)==70000);
+    fitted.reset(context(&a,nullptr));
+    CHECK(!fitted);
+    {
+        // A measured byte-per-token ratio widens the budget for text that
+        // tokenizes densely; tiny reports and a model switch leave the default.
+        put(large,"content",str(std::string(200000,'a').c_str()));
+        fitted.reset(context(&a,nullptr));
+        CHECK(!fitted);
+        observe_prompt_tokens(a,40000,100);
+        CHECK(a.context_bytes_per_token==0);
+        observe_prompt_tokens(a,400000,100000);
+        CHECK(a.context_bytes_per_token==4.0);
+        fitted.reset(context(&a,nullptr));
+        CHECK(fitted&&json_object_get_string_len(get(at(fitted.get(),0),"content"))==200000);
+        const std::string model=sget(a.config,"model");
+        put(a.config,"model",str("another-model"));
+        fitted.reset(context(&a,nullptr));
+        CHECK(!fitted);
+        put(a.config,"model",str(model.c_str()));
+        a.context_bytes_per_token=0;
+        a.context_model.clear();
+        JsonPtr deepseek(obj());
+        put(deepseek.get(),"base_url",str("https://api.deepseek.com/v1"));
+        put(deepseek.get(),"model",str("deepseek-v4-pro"));
+        CHECK(model_context_window(deepseek.get())==1048576);
+        put(deepseek.get(),"base_url",str("https://api.deepseek.company"));
+        CHECK(model_context_window(deepseek.get())==200000);
+    }
+    {
+        // A window too small for the tool definitions says so instead of
+        // asking for a shorter request.
+        JsonPtr tools(schemas(&a));
+        put(a.config,"context_window",json_object_new_int(8000));
+        put(large,"content",str("hi"));
+        a.error[0]=0;
+        fitted.reset(context(&a,tools.get()));
+        CHECK(!fitted&&strstr(a.error,"8000"));
+        put(a.config,"context_window",json_object_new_int(70000));
+        a.error[0]=0;
+        fitted.reset(context(&a,tools.get()));
+        CHECK(fitted&&!a.error[0]);
+    }
+    reset_session(&a);
     for(int i=0;i<10;i++){
         J *m=obj();
         put(m,"role",str("user"));
@@ -506,9 +581,22 @@ static void test_context_and_validation(void){
     J *shot=obj();
     put(shot,"role",str("tool"));
     put(shot,"tool_call_id",str("shot"));
-    const std::string oversized=R"({"content":[{"type":"image","data":")"+std::string(CONTEXT_LIMIT*2,'A')+
+    {
+        // write_file accepts FILE_LIMIT bytes; its escaped arguments must parse.
+        std::string body;
+        while(body.size()<FILE_LIMIT-64)body+="line \"quoted\"\t值\n";
+        JsonPtr payload(obj());
+        put(payload.get(),"path",str("big.txt"));
+        put(payload.get(),"content",str(body.c_str()));
+        const char *wire=json_object_to_json_string_ext(payload.get(),JSON_C_TO_STRING_PLAIN);
+        CHECK(strlen(wire)>FILE_LIMIT);
+        JsonPtr parsed(parse_tool_arguments(wire));
+        CHECK(parsed&&strlen(sget(parsed.get(),"content"))==body.size());
+        CHECK(!parse_tool_arguments(std::string(TOOL_ARGUMENTS_LIMIT+1,' ').c_str()));
+    }
+    const std::string oversized=R"({"content":[{"type":"image","data":")"+std::string(256000,'A')+
         R"("},{"type":"text","text":"Desktop tree still available"},{"type":"text","text":")"+
-        std::string(CONTEXT_LIMIT*2,'x')+R"("}]})";
+        std::string(256000,'x')+R"("}]})";
     put(shot,"content",str(oversized.c_str()));
     add(a.messages,shot);
     bool compacted=false;
@@ -623,9 +711,10 @@ static void test_tool_configuration(){
                 if(!strncasecmp(line,"Authorization:",14))put(capture,"authorization",str(line));
                 if(!strncasecmp(line,"x-api-key:",10))put(capture,"key",str(line));
                 if(!strncasecmp(line,"anthropic-version:",18))put(capture,"version",str(line));
+                if(!strncasecmp(line,"Expect:",7))put(capture,"expect",str(line));
             }
             free(line);
-            if(content_length<0||content_length>500000)_exit(2);
+            if(content_length<0||content_length>4000000)_exit(2);
             std::string body(static_cast<size_t>(content_length),'\0');
             if(content_length&&fread(body.data(),1,body.size(),stream)!=body.size())_exit(2);
             J *parsed=json_tokener_parse(body.c_str());
@@ -654,7 +743,7 @@ static J *capture(App *a,int i){
     char path[PATH_MAX],suffix[64];
     snprintf(suffix,sizeof suffix,"/request-%d.json",i);
     CHECK(!path_suffix(path,a->root,suffix));
-    char *text=read_bytes(path,500000,NULL);
+    char *text=read_bytes(path,4500000,NULL);
     CHECK(text);
     J *j=json_tokener_parse(text);
     free(text);
@@ -779,21 +868,36 @@ static void test_recovery_and_loops(void){
     CHECK(workflow(&a,{
         model_tool("bad","run_shell",command("exit 7")),
         model_tool("unrelated","list_files",args(".")),
+        model_tool("unrelated-shell","run_shell",command("pwd")),
         model_reply(nullptr,"False success")
     })!=0);
     CHECK(!strcmp(a.state,"失败"));
     CHECK(!strstr(json_object_to_json_string(a.messages),"False success"));
     app_cleanup(&a);
     a=fresh();
+    CHECK(workflow(&a,{
+        model_tool("first","run_shell",command("test -f a")),
+        model_tool("second","run_shell",command("test -f b")),
+        model_tool("fix-one","run_shell",command("touch a")),
+        model_tool("verify-one","run_shell",command("test -f a")),
+        model_reply(nullptr,"False success")
+    })!=0);
+    CHECK(strstr(a.error,"未恢复"));
+    app_cleanup(&a);
+    a=fresh();
     J *write=args("ready.txt");
     put(write,"content",str("ready"));
     put(write,"expected_sha256",nullptr);
+    J *retry=arr();
+    add(retry,model_call("retry1","run_shell",command("test -f ready.txt")));
+    add(retry,model_call("retry2","run_shell",command("test -r ready.txt")));
+    add(retry,model_call("retry3","run_shell",command("test -s ready.txt")));
     CHECK(!workflow(&a,{
         model_tool("missing","run_shell",command("test -f ready.txt")),
         model_tool("missing2","run_shell",command("test -r ready.txt")),
         model_tool("missing3","run_shell",command("test -s ready.txt")),
         model_tool("create","write_file",write),
-        model_tool("retry","run_shell",command("test -f ready.txt")),
+        model_reply(retry),
         model_reply(nullptr,"已创建并核对。")
     }));
     CHECK(!strcmp(a.state,"本轮结束"));
@@ -807,13 +911,19 @@ static void test_recovery_and_loops(void){
     add(last,model_call("read3","read_file",args("stable.txt")));
     add(last,model_call("read4","read_file",args("stable.txt")));
     add(last,model_call("write-after-repeat","write_file",write));
+    a.on_tool_start=[&](const char *id,const char *,J *){
+        if(!strcmp(id,"read4"))fixture(&a,"/stable.txt","new from another session",24);
+    };
     CHECK(!workflow(&a,{
         model_tool("read1","read_file",args("stable.txt")),
         model_tool("read2","read_file",args("stable.txt")),
         model_reply(last),
         model_reply(nullptr,"已改用其他操作。")
     }));
-    CHECK(strstr(sget(at(a.messages,alen(a.messages)-3),"content"),"cached_result"));
+    CHECK(strstr(sget(at(a.messages,alen(a.messages)-4),"content"),"recovery_hint"));
+    JsonPtr fresh_read(json_tokener_parse(sget(at(a.messages,alen(a.messages)-3),"content")));
+    CHECK(!strcmp(sget(fresh_read.get(),"content"),"new from another session"));
+    CHECK(!get(fresh_read.get(),"recovery_hint"));
     char path[PATH_MAX];
     CHECK(!path_suffix(path,a.root,"/after-repeat.txt"));
     CHECK(access(path,F_OK)==0);
@@ -848,6 +958,22 @@ static void test_recovery_and_loops(void){
     CHECK(kept&&!strcmp(kept,"keep"));
     free(kept);
     app_cleanup(&a);
+    // A shell fallback can produce exactly the file a stale edit attempted.
+    for(const bool exact:{true,false}){
+        a=fresh();
+        fixture(&a,"/existing.txt","keep",4);
+        J *edit=args("existing.txt");
+        put(edit,"old_text",str("keep"));
+        put(edit,"new_text",str("changed"));
+        put(edit,"expected_sha256",str("stale-hash"));
+        int rc=workflow(&a,{
+            model_tool("conflict","edit_file",edit),
+            model_tool("fallback","run_shell",command(exact?"printf changed > existing.txt":"printf different > existing.txt")),
+            model_reply(nullptr,"Done")
+        });
+        CHECK((rc==0)==exact);
+        app_cleanup(&a);
+    }
     // Exploratory read_file miss on an optional file resolves once a subsequent read succeeds.
     a=fresh();
     fixture(&a,"/present.txt","present",7);
@@ -1676,6 +1802,38 @@ static void type_terminal(int fd,std::string &output,const std::string &text){
     CHECK(fcntl(fd,F_SETFL,flags)==0);
     CHECK(used==text.size());
 }
+static void test_large_chat_history(){
+    App a=fresh();
+    char id[33];
+    id_string(id);
+    a.conversation_id=id;
+    CHECK(history_save(a,id,"Long conversation",a.config));
+    J *message=obj();
+    put(message,"role",str("user"));
+    constexpr size_t payload_size=16001000;
+    put(message,"content",str(std::string(payload_size,'x').c_str()));
+    add(a.messages,message);
+    history_checkpoint(a,0);
+    const fs::path file=fs_path(a.config_dir)/"history"/(std::string(id)+".data.json");
+    CHECK(fs::file_size(file)>32000000);
+    JsonPtr reopened(history_context(a,id));
+    CHECK(alen(reopened.get())==1);
+    CHECK(json_object_get_string_len(get(at(reopened.get(),0),"content"))==payload_size);
+    reopened.reset();
+    reset_session(&a);
+    J *next=obj();
+    put(next,"role",str("user"));
+    put(next,"content",str("continue"));
+    add(a.messages,next);
+    history_checkpoint(a,0);
+    JsonPtr saved(history_read(a,id));
+    CHECK(alen(get(saved.get(),"context"))==1);
+    J *transcript=get(saved.get(),"transcript");
+    CHECK(alen(transcript)==2);
+    CHECK(json_object_get_string_len(get(at(transcript,0),"content"))==payload_size);
+    CHECK(!strcmp(sget(at(transcript,1),"content"),"continue"));
+    app_cleanup(&a);
+}
 static void test_chat_history_scroll(){
     App a=fresh();
     const char *id="11111111111111111111111111111111";
@@ -2041,7 +2199,38 @@ static void test_chat_actions_layout(){
     type_terminal(master,output,"\x7f\x7f\x7f");
     CHECK(terminal_until(master,output,"Type / for settings"));
     output.clear();
+    // A lone "/" waits for Enter: a pause (slow typing, an input method still
+    // composing the next letters) must not open the menu over a command.
+    auto settle=[&](double seconds){
+        const double until=monotime()+seconds;
+        while(monotime()<until){
+            pollfd p{master,POLLIN,0};
+            if(poll(&p,1,50)<=0)continue;
+            char bytes[4096];
+            const ssize_t n=read(master,bytes,sizeof bytes);
+            if(n<0&&(errno==EAGAIN||errno==EINTR))continue;
+            if(n<=0)break;
+            output.append(bytes,static_cast<size_t>(n));
+        }
+    };
     type_terminal(master,output,"/");
+    CHECK(terminal_until(master,output,"keep typing a command"));
+    settle(0.6);
+    CHECK(terminal_text(output).find("Back to chat")==std::string::npos);
+    type_terminal(master,output,"undo");
+    settle(0.4);
+    CHECK(terminal_text(output).find("Back to chat")==std::string::npos);
+    // Enter runs the slowly typed "/undo" itself: nothing to undo here.
+    output.clear();
+    type_terminal(master,output,"\r");
+    CHECK(terminal_until(master,output,"No recorded file changes to undo"));
+    CHECK(output.find("Back to chat")==std::string::npos);
+    // "/" and Enter open the menu.
+    output.clear();
+    type_terminal(master,output,"/");
+    CHECK(terminal_until(master,output,"keep typing a command"));
+    output.clear();
+    type_terminal(master,output,"\r");
     CHECK(terminal_until(master,output,"0. Back to chat"));
     CHECK(output.find("Chat actions")<output.find("❯ 1. Select model"));
     CHECK(output.find("2. Reasoning mode")<output.find("3. Approval mode"));
@@ -2251,7 +2440,7 @@ static void test_guided_approval(){
     CHECK(terminal_until(master,output,"model-test (openai)"));
     output.clear();type_terminal(master,output,"0\n");
     CHECK(terminal_until(master,output,"❯ "));
-    type_terminal(master,output,"/");
+    type_terminal(master,output,"/\r");
     CHECK(terminal_until(master,output,"❯ 1. Select model"));
     output.clear();
     type_terminal(master,output,"\x1b");
@@ -2542,6 +2731,78 @@ static void test_picker_failed_status(){
     output.clear();type_terminal(master,output,"0\n");CHECK(terminal_until(master,output,"[1] Start chat"));CHECK(write(master,"0\n",2)==2);
     CHECK(reap_pty(master,child)==0);server_done(server);app_cleanup(&a);
 }
+static void test_member_basics(){
+    CHECK(member_name_valid("Reviewer")&&member_name_valid("架构评审")&&member_name_valid("qa-2_x"));
+    CHECK(!member_name_valid("")&&!member_name_valid("two words")&&!member_name_valid("a@b")&&!member_name_valid("DeskCode")&&!member_name_valid("deskcode"));
+    CHECK(!member_name_valid("这个名字一共有二十五个字这个名字一共有二十五个字吧"));
+    CHECK(member_permission_valid("chat")&&member_permission_valid("read")&&member_permission_valid("write")&&!member_permission_valid("all"));
+    std::vector<MemberDef> roster(3);
+    roster[0].id="m1";roster[0].name="评审";
+    roster[1].id="m2";roster[1].name="评审组";
+    roster[2].id="m3";roster[2].name="QA";
+    // The longest name wins; order is first appearance; addresses are not mentions.
+    Mentions named=parse_mentions("@qa 看下，@评审组：也看看。mail a@QA.com @评审，再来 @DeskCode",roster);
+    CHECK(named.main&&named.members==std::vector<std::string>({"m3","m2","m1"}));
+    // Chinese needs no space after a name; a Latin name must not run on.
+    CHECK(parse_mentions("@评审看一下",roster).members==std::vector<std::string>({"m1"}));
+    CHECK(parse_mentions("@QA看看 @qa-team @QAteam",roster).members==std::vector<std::string>({"m3"}));
+    CHECK(parse_mentions("@QAteam @qa_x",roster).members.empty());
+    CHECK(parse_mentions("@DeskCode看看",roster).main&&!parse_mentions("@DeskCoder",roster).main);
+    CHECK(parse_mentions("nobody",roster).members.empty()&&!parse_mentions("@Desk",roster).main);
+    // Notes carry a member's words to the main AI and back to the transcript.
+    MemberReply reply;
+    reply.text="看起来没问题";
+    reply.tools="读取 a.py";
+    JsonPtr note(member_note(roster[0],reply));
+    CHECK(!strcmp(sget(note.get(),"role"),"user")&&!strcmp(sget(note.get(),"_member"),"m1")&&member_note_text(note.get())=="看起来没问题");
+    CHECK(strstr(sget(note.get(),"content"),"看起来没问题")&&strstr(sget(note.get(),"content"),"读取 a.py"));
+    JsonPtr messages(json_tokener_parse(R"([
+        {"role":"user","content":"请修复 a.py","_turn":"t1"},
+        {"role":"assistant","content":"我来看看","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.py\"}"}}]},
+        {"role":"tool","tool_call_id":"c1","content":"{\"ok\":false,\"error\":\"missing\"}"},
+        {"role":"assistant","content":"修好了"}
+    ])"));
+    add(messages.get(),note.release());
+    const std::string text=member_transcript(messages.get(),100000);
+    CHECK(text.find("请修复 a.py")!=std::string::npos&&text.find("[DeskCode] 我来看看")!=std::string::npos&&text.find("a.py")!=std::string::npos);
+    CHECK(text.find("[评审] 看起来没问题")!=std::string::npos&&text.find("missing")==std::string::npos);
+    // Too long: the first request stays, then the latest entries.
+    const std::string cut=member_transcript(messages.get(),130);
+    CHECK(cut.find("请修复 a.py")!=std::string::npos&&cut.find("看起来没问题")!=std::string::npos&&cut.find("我来看看")==std::string::npos);
+    JsonPtr entries(session_events::transcript_entries(messages.get(),100));
+    J *last=at(entries.get(),alen(entries.get())-1);
+    CHECK(!strcmp(sget(last,"role"),"assistant")&&!strcmp(sget(last,"author"),"m1")&&!strcmp(sget(last,"author_name"),"评审")&&!strcmp(sget(last,"text"),"看起来没问题"));
+}
+static void test_context_for_model(){
+    JsonPtr messages(json_tokener_parse(R"([
+        {"role":"user","content":"read it","_turn":"t1"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"functions.read_file:0","type":"function","function":{"name":"read_file","arguments":"{}"}}],
+         "_anthropic_content":[{"type":"thinking","thinking":"secret plan","signature":"sig-1"}]},
+        {"role":"tool","tool_call_id":"functions.read_file:0","content":"{\"ok\":true}"},
+        {"role":"assistant","content":"again","tool_calls":[{"id":"functions.read_file:0","type":"function","function":{"name":"read_file","arguments":"{}"}},
+                                                             {"id":"toolu_01ABCdef-_","type":"function","function":{"name":"list_files","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"functions.read_file:0","content":"{}"},
+        {"role":"tool","tool_call_id":"toolu_01ABCdef-_","content":"{}"},
+        {"role":"tool","tool_call_id":"orphan id","content":"{}"}
+    ])"));
+    JsonPtr carried(context_for_model(messages.get()));
+    CHECK(alen(carried.get())==7);
+    const std::string text=json_object_to_json_string(carried.get());
+    // Signed thinking stays with the model that wrote it; nothing else is lost.
+    CHECK(text.find("secret plan")==std::string::npos&&text.find("_anthropic_content")==std::string::npos);
+    CHECK(!strcmp(sget(at(carried.get(),0),"_turn"),"t1")&&!strcmp(sget(at(carried.get(),3),"content"),"again"));
+    auto call_id=[&](size_t m,size_t k){return std::string(sget(at(get(at(carried.get(),m),"tool_calls"),k),"id"));};
+    auto result_id=[&](size_t m){return std::string(sget(at(carried.get(),m),"tool_call_id"));};
+    auto valid=[](const std::string &id){
+        return !id.empty()&&id.size()<=40&&std::all_of(id.begin(),id.end(),[](char ch){return isalnum(static_cast<unsigned char>(ch))||ch=='_'||ch=='-';});
+    };
+    // Each result answers its own call, also when a provider reused the id.
+    CHECK(call_id(1,0)==result_id(2)&&call_id(3,0)==result_id(4)&&call_id(3,1)==result_id(5));
+    CHECK(call_id(1,0)!=call_id(3,0)&&call_id(3,1)=="toolu_01ABCdef-_");
+    for(const auto &id:{call_id(1,0),call_id(3,0),call_id(3,1),result_id(6)})CHECK(valid(id));
+    // The original is untouched.
+    CHECK(get(at(messages.get(),1),"_anthropic_content")&&!strcmp(sget(at(messages.get(),2),"tool_call_id"),"functions.read_file:0"));
+}
 static void test_model_switch_requests(){
     App a=fresh();json_object_put(a.config);a.config=config("original","openai");
     put(a.config,"model",str("original-model"));put(a.config,"api_key",str("original-test-key"));
@@ -2560,7 +2821,7 @@ static void test_model_switch_requests(){
     if(!child){setenv("TERM","xterm-256color",1);setenv("NO_COLOR","1",1);execl("./build/desk","desk","--lang","en","--workspace",a.root,static_cast<char *>(nullptr));_exit(127);}
     std::string output;type_terminal(master,output,"1\n1\noriginal work\n");CHECK(terminal_until(master,output,"Thinking..."));
     output.clear();type_terminal(master,output,"pending work\npending follow\n/\n1\n2\n");
-    CHECK(terminal_until(master,output,"Selected model: selected-model"));
+    CHECK(terminal_until(master,output,"now uses selected-model"));
     CHECK(terminal_until(master,output,"SECOND_QUEUED_ON_SELECTED"));wait_for_chat_prompt(master,output,"SECOND_QUEUED_ON_SELECTED");
     CHECK(output.find("ORIGINAL_FINISHED")!=std::string::npos);
     // Re-entering and reselecting the current model must retain its context.
@@ -2583,9 +2844,11 @@ static void test_model_switch_requests(){
     for(int i=0;i<4;i++){
         JsonPtr request(capture(&target,i));J *body=get(request.get(),"body"),*messages=get(body,"messages");
         CHECK(!strcmp(sget(request.get(),"path"),"/v1/messages"));CHECK(!get(request.get(),"authorization"));CHECK(strstr(sget(request.get(),"key"),"selected-test-key"));
-        CHECK(!strcmp(sget(body,"model"),"selected-model"));CHECK(!get(body,"system"));CHECK(alen(messages)==static_cast<size_t>(i*2+1));
+        // The new model continues the conversation: it sees the first request and its answer.
+        CHECK(!strcmp(sget(body,"model"),"selected-model"));CHECK(!get(body,"system"));CHECK(alen(messages)==static_cast<size_t>(i*2+3));
         CHECK(!strcmp(sget(at(get(at(messages,alen(messages)-1),"content"),0),"text"),expected[i]));
-        CHECK(std::string(json_object_to_json_string(messages)).find("original work")==std::string::npos);
+        const std::string sent=json_object_to_json_string(messages);
+        CHECK(sent.find("original work")!=std::string::npos&&sent.find("ORIGINAL_FINISHED")!=std::string::npos);
     }
     app_cleanup(&target);app_cleanup(&a);
 }
@@ -2708,6 +2971,45 @@ static void test_layout_and_markdown(){
     CHECK(wrapped.size()==2);
     for(const auto &line:wrapped)CHECK(ui_width(line)<=6);
     CHECK(wrapped[1].rfind("\033[38;5;114m",0)==0);
+    // Narrow runs (paths, key names, English words) wrap whole; CJK text still
+    // breaks between characters, and a run longer than a line breaks as before.
+    CHECK(ui_word_width("~/Projects 下")==10);
+    CHECK(ui_word_width("\033[38;5;214m~/Projects\033[0m 下")==10);
+    CHECK(ui_word_width("中文")==0);
+    CHECK(ui_word_width("Ctrl+D返回")==6);
+    {
+        const auto keys=ui_wrap("撤回 · Ctrl+D 返回",12);
+        CHECK(keys.size()==2&&keys[1]=="Ctrl+D 返回");
+        const auto path=ui_wrap("比如初始化 \033[38;5;214m~/Projects\033[0m 下的某个工程",16);
+        size_t holding=0;
+        for(const auto &line:path){
+            CHECK(ui_width(line)<=16);
+            holding+=line.find("~/Projects")!=std::string::npos;
+        }
+        CHECK(holding==1);
+        CHECK(ui_wrap("中文中文中文",5).size()==3);
+        const auto long_word=ui_wrap("abcdefghijklmnop",5);
+        CHECK(long_word.size()==4&&long_word[3]=="p");
+
+        // The transcript keeps the hanging indent on the row a word moves to,
+        // and a space never opens a wrapped row.
+        std::vector<std::string> rows;
+        layout_transcript_rows("  比如初始化 ~/Projects 下的某个工程\n",16,rows);
+        CHECK(rows.size()==3&&rows[1].rfind("  ~/Projects",0)==0);
+        for(const auto &row:rows)CHECK(ui_width(row)<=16);
+        rows.clear();
+        layout_transcript_rows("abcd efgh ijkl\n",9,rows);
+        CHECK(rows.size()==2&&rows[0]=="abcd efgh"&&rows[1]=="ijkl");
+        rows.clear();
+        layout_transcript_rows("中文中文中文\n",5,rows);
+        CHECK(rows.size()==3);
+        rows.clear();
+        layout_transcript_rows("/ 命令面板 · Shift+Tab 计划模式 · @+Tab 选文件 · /rewind 回退 · /undo 撤回 · Ctrl+D 返回\n",40,rows);
+        for(const auto &row:rows){
+            CHECK(row.find("Ctr")==std::string::npos||row.find("Ctrl+D")!=std::string::npos);
+            CHECK(row.find("Shi")==std::string::npos||row.find("Shift+Tab")!=std::string::npos);
+        }
+    }
     // Without colour the reply is untouched apart from the hanging indent, and
     // terminal control bytes from the model never reach the terminal.
     {
@@ -2909,6 +3211,16 @@ static void test_headless(){
             CHECK(run.status==1&&!strcmp(sget(result.get(),"status"),"approval_required"));
             CHECK(strstr(sget(result.get(),"error"),"--approval"));
             CHECK(access(path.c_str(),F_OK)!=0);
+            // Nobody refused: the tool result says approval could not be asked,
+            // and numbers print short (no 2.8999999999999999).
+            J *calls=get(result.get(),"tools");
+            CHECK(alen(calls)==1&&strstr(sget(at(calls,0),"error"),"no interactive terminal"));
+            CHECK(!strstr(sget(at(calls,0),"error"),"declined"));
+            const std::string raw=run.out;
+            const size_t at_elapsed=raw.find("\"elapsed_seconds\":");
+            CHECK(at_elapsed!=std::string::npos);
+            const std::string number=raw.substr(at_elapsed+18,raw.find_first_of(",}",at_elapsed)-at_elapsed-18);
+            CHECK(!number.empty()&&number.size()<=6);
         }
         app_cleanup(&a);
     }
@@ -3289,6 +3601,51 @@ static void test_v1_13_features(){
         JsonPtr bad_res(tool_call(&a,"search_text",bad_re.get()));
         CHECK(get(bad_res.get(),"error"));
 
+        // Regex searches skip files and lines that lack the text every match
+        // must contain; the extraction stays empty whenever it cannot be sure.
+        CHECK(required_literal("str[a-z]+_chk\\(")=="_chk(");
+        CHECK(required_literal("foo|barbaz").empty());
+        CHECK(required_literal("colou?r")=="colo");
+        CHECK(required_literal("ab+cdef")=="cdef");
+        CHECK(required_literal("a.*bcd")=="bcd");
+        CHECK(required_literal("(foo)?barbaz")=="barbaz");
+        CHECK(required_literal("\\bword\\b")=="word");
+        CHECK(required_literal("\\d+px_size")=="px_size");
+        CHECK(required_literal("[abc]+def")=="def");
+        CHECK(required_literal("abc+?d")=="abc");
+        CHECK(required_literal("a\\.b\\(c")=="a.b(c");
+        CHECK(required_literal("[(]abc[)]")=="abc");
+        CHECK(required_literal("(a[)]b)cde")=="cde");
+        CHECK(required_literal("x{2,3}y").empty());
+        CHECK(required_literal("(unclosed").empty());
+        // An escape takes its operand along: \x41 is "A", never the text "41".
+        CHECK(required_literal("\\x41BCD")=="BCD");
+        CHECK(required_literal(std::string("\\")+"u0041bcd")=="bcd");
+        CHECK(required_literal("foo\\cIbarx")=="barx");
+        CHECK(required_literal("(a)\\12xyz")=="xyz");
+        const char *escaped="ABCD = 1;\n";
+        CHECK(!atomic_file((std::string(a.root)+"/pkg/escaped.txt").c_str(),escaped,strlen(escaped),0600));
+        {
+            JsonPtr rq(args("pkg"));
+            put(rq.get(),"query",str("\\x41BCD ="));
+            put(rq.get(),"regex",json_object_new_boolean(true));
+            put(rq.get(),"file_pattern",str("escaped.txt"));
+            JsonPtr rr(tool_call(&a,"search_text",rq.get()));
+            CHECK(!get(rr.get(),"error")&&alen(get(rr.get(),"matches"))==1);
+        }
+        const char *spelling="colour = 1;\ncolor = 2;\ncolr = 3;\nCOLOUR = 4;\n";
+        CHECK(!atomic_file((std::string(a.root)+"/pkg/spelling.txt").c_str(),spelling,strlen(spelling),0600));
+        for(const auto &[pattern,ci,expected]:std::vector<std::tuple<const char *,bool,size_t>>{
+                {"colou?r =",false,2},{"colou?r =",true,3},{"col[o]?u?r =",false,3},{"^colr",false,1},{"COLOU?R",false,1}}){
+            JsonPtr rq(args("pkg"));
+            put(rq.get(),"query",str(pattern));
+            put(rq.get(),"regex",json_object_new_boolean(true));
+            if(ci)put(rq.get(),"case_insensitive",json_object_new_boolean(true));
+            put(rq.get(),"file_pattern",str("*.txt"));
+            JsonPtr rr(tool_call(&a,"search_text",rq.get()));
+            CHECK(!get(rr.get(),"error")&&alen(get(rr.get(),"matches"))==expected);
+        }
+
         auto completed=workspace_complete_files(a,"target",20);
         for(const auto &c:completed)CHECK(c.find("ignored_out")==std::string::npos&&c.find(".gen.cpp")==std::string::npos);
         auto keep_comp=workspace_complete_files(a,"keep",10);
@@ -3302,6 +3659,69 @@ static void test_v1_13_features(){
     CHECK(!safe_readonly_command("git status && rm -rf /"));
     CHECK(!safe_readonly_command("cat pkg/keep.cpp | sh"));
     CHECK(!safe_readonly_command("git checkout -f"));
+    // Options that write files or run programs need approval.
+    for(const char *risky:{"git diff --output=/tmp/x","git log --out=notes.txt","git show --ext-diff HEAD",
+                           "git diff --textconv","rg --hostname-bin=sh x .","rg --pre sh x","date -s 2020-01-01",
+                           "date -us 2020-01-01","date --set=2020-01-01","file -C -m magic","file -bC x",
+                           "date --s 2020-01-01","date --se=2020-01-01","git diff --o=out.txt","file --c -m magic"})
+        CHECK(!safe_readonly_command(risky));
+    for(const char *fine:{"git diff --stat","git log --oneline -5","git show HEAD:README.md","rg -n --pre-glob '*.gz' x .",
+                          "date -u","file -b README.md","grep -rn todo src"})
+        CHECK(safe_readonly_command(fine));
+    {
+        // A repository config that runs programs on status/diff withdraws
+        // auto-approval for git, not for other read-only commands.
+        const std::string repo=std::string(a.root)+"/cfgrepo";
+        CHECK(!mkdirs((repo+"/.git").c_str(),0700));
+        CHECK(!mkdirs((repo+"/sub").c_str(),0700));
+        const char *plain="[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://example.com/x.git\n";
+        CHECK(!atomic_file((repo+"/.git/config").c_str(),plain,strlen(plain),0600));
+        CHECK(!git_config_runs_programs((repo+"/sub").c_str()));
+        CHECK(safe_readonly_command("git status",(repo+"/sub").c_str()));
+        // A key may share the header's line, and a quoted subsection may hold ']'.
+        const char *same_line_plain="[core] bare = false\n[remote \"o]x\"] url = https://example.com/x.git\n";
+        CHECK(!atomic_file((repo+"/.git/config").c_str(),same_line_plain,strlen(same_line_plain),0600));
+        CHECK(!git_config_runs_programs((repo+"/sub").c_str()));
+        for(const char *risky_config:{"[core]\n\tfsmonitor = ./hook.sh\n","[diff \"bin\"]\n  TextConv = sh -c x\n",
+                                      "[filter \"lfs\"]\n\tclean = run %f\n","[include]\n\tpath = other\n",
+                                      "[gpg]\n\tprogram = ./sign\n","[core] fsmonitor = ./hook.sh\n",
+                                      "[diff \"a]b\\\"c\"]textconv=x\n","[core]\n\thooksPath = .githooks\n"}){
+            CHECK(!atomic_file((repo+"/.git/config").c_str(),risky_config,strlen(risky_config),0600));
+            CHECK(git_config_runs_programs((repo+"/sub").c_str()));
+            CHECK(!safe_readonly_command("git status",(repo+"/sub").c_str()));
+            CHECK(safe_readonly_command("ls",(repo+"/sub").c_str()));
+        }
+        // A worktree points at its git dir, whose commondir holds the shared config.
+        const std::string wt=std::string(a.root)+"/cfgwt";
+        CHECK(!mkdirs((wt+"/gitdir").c_str(),0700));
+        const std::string pointer="gitdir: "+wt+"/gitdir\n";
+        CHECK(!atomic_file((wt+"/.git").c_str(),pointer.data(),pointer.size(),0600));
+        CHECK(!atomic_file((wt+"/gitdir/commondir").c_str(),"../../cfgrepo/.git\n",19,0600));
+        CHECK(git_config_runs_programs(wt.c_str()));
+        CHECK(!atomic_file((repo+"/.git/config").c_str(),plain,strlen(plain),0600));
+        CHECK(!git_config_runs_programs(wt.c_str()));
+        // status and diff write the refreshed index, which runs this hook.
+        CHECK(!mkdirs((repo+"/.git/hooks").c_str(),0700));
+        CHECK(!atomic_file((repo+"/.git/hooks/post-index-change").c_str(),"#!/bin/sh\n",10,0700));
+        CHECK(git_config_runs_programs((repo+"/sub").c_str()));
+        CHECK(git_config_runs_programs(wt.c_str()));
+        fs::remove(fs_path(repo+"/.git/hooks/post-index-change"));
+        CHECK(!git_config_runs_programs((repo+"/sub").c_str()));
+        // Without a .git, a directory that is itself a repository is used.
+        const std::string bare=std::string(a.root)+"/cfgbare";
+        CHECK(!mkdirs((bare+"/objects").c_str(),0700));
+        CHECK(!mkdirs((bare+"/refs/heads").c_str(),0700));
+        CHECK(!atomic_file((bare+"/HEAD").c_str(),"ref: refs/heads/main\n",21,0600));
+        CHECK(!atomic_file((bare+"/config").c_str(),plain,strlen(plain),0600));
+        CHECK(!git_config_runs_programs((bare+"/refs/heads").c_str()));
+        const char *bare_risky="[core]\n\tfsmonitor = ./hook.sh\n";
+        CHECK(!atomic_file((bare+"/config").c_str(),bare_risky,strlen(bare_risky),0600));
+        CHECK(git_config_runs_programs(bare.c_str()));
+        CHECK(git_config_runs_programs((bare+"/refs/heads").c_str()));
+        fs::remove_all(fs_path(repo));
+        fs::remove_all(fs_path(wt));
+        fs::remove_all(fs_path(bare));
+    }
     {
         a.yes=false;
         a.auto_edit=true;
@@ -3329,6 +3749,14 @@ static void test_v1_13_features(){
             put(fq.get(),"url",str(blocked_url));
             JsonPtr fr(tool_call(&a,"web_fetch",fq.get()));
             CHECK(get(fr.get(),"error"));
+        }
+        // A public page redirecting to loopback must not reach local services;
+        // the model asking for a loopback URL directly still may.
+        for(const char *local_target:{"http://127.0.0.1:8080/admin","http://localhost/","http://[::1]:9000/","https://localhost/x"}){
+            std::string clean,resolve,why;
+            CHECK(!validate_fetch_url(local_target,clean,resolve,why,false));
+            CHECK(why.find("重定向")!=std::string::npos||why.find("redirect")!=std::string::npos);
+            CHECK(validate_fetch_url(local_target,clean,resolve,why,true)&&resolve.empty());
         }
         int sfd=socket(AF_INET,SOCK_STREAM,0);
         CHECK(sfd>=0);
@@ -3456,6 +3884,49 @@ static void test_v1_14_features(){
         CHECK(iget(r_env_nosb.get(),"exit_code",-1)==0);
         CHECK(access(shm_probe,F_OK)==0);
         unlink(shm_probe);
+
+        // DeskCode's own config (API keys, OAuth tokens) is unreadable to sandboxed
+        // commands, while the rest of the filesystem stays readable and listable.
+        char hidden_cfg[128];
+        snprintf(hidden_cfg,sizeof hidden_cfg,"/dev/shm/desk-hidden-config-%d",static_cast<int>(getpid()));
+        CHECK(!mkdirs(hidden_cfg,0700));
+        const std::string hidden_auth=std::string(hidden_cfg)+"/auth.json";
+        CHECK(!atomic_file(hidden_auth.c_str(),"sk-must-not-leak",16,0600));
+        char saved_cfg[PATH_MAX];
+        snprintf(saved_cfg,sizeof saved_cfg,"%s",a.config_dir);
+        snprintf(a.config_dir,sizeof a.config_dir,"%s",hidden_cfg);
+        JsonPtr r_secret(run_command(&a,("cat "+hidden_auth).c_str(),5000));
+        CHECK(iget(r_secret.get(),"exit_code",0)!=0);
+        CHECK(!strstr(sget(r_secret.get(),"output"),"sk-must-not-leak"));
+        JsonPtr r_list(run_command(&a,"ls /dev/shm >/dev/null && head -c1 /etc/passwd >/dev/null && echo readable",5000));
+        CHECK(iget(r_list.get(),"exit_code",-1)==0);
+        CHECK(strstr(sget(r_list.get(),"output"),"readable"));
+        a.sandbox=false;
+        JsonPtr r_open(run_command(&a,("cat "+hidden_auth).c_str(),5000));
+        CHECK(strstr(sget(r_open.get(),"output"),"sk-must-not-leak"));
+        a.sandbox=true;
+        snprintf(a.config_dir,sizeof a.config_dir,"%s",saved_cfg);
+        unlink(hidden_auth.c_str());
+        rmdir(hidden_cfg);
+    }
+
+    // Credentials in variable names or connection strings stay out of commands;
+    // proxies and ordinary settings pass through.
+    CHECK(sensitive_env("OPENAI_API_KEY","x"));
+    CHECK(sensitive_env("GH_PAT","x"));
+    CHECK(sensitive_env("AWS_CREDENTIALS_FILE","x"));
+    CHECK(sensitive_env("DATABASE_URL","postgres://app:hunter2@db.internal:5432/main"));
+    CHECK(!sensitive_env("DATABASE_URL","postgres://db.internal:5432/main"));
+    CHECK(!sensitive_env("REPO_URL","https://git@github.com/x/y"));
+    CHECK(!sensitive_env("HTTPS_PROXY","http://user:pw@proxy:3128"));
+    CHECK(!sensitive_env("GIT_AUTHOR_NAME","Dev"));
+    CHECK(!sensitive_env("XAUTHORITY","/run/user/1000/xauth"));
+    CHECK(!sensitive_env("PATH","/usr/bin"));
+    {
+        setenv("DESK_TEST_DB_URL","mysql://root:pw-must-not-leak@localhost/db",1);
+        JsonPtr r_env(run_command(&a,"echo \"[$DESK_TEST_DB_URL]\"",5000));
+        unsetenv("DESK_TEST_DB_URL");
+        CHECK(strstr(sget(r_env.get(),"output"),"[]"));
     }
 
     // 2. Atomic multi-hunk multi_edit + rollback on failed hunk + /undo.
@@ -3996,6 +4467,20 @@ static void test_v1_16_features(){
 
         auto skills=list_skills(a);
         CHECK(skills.size()==1&&skills[0].name=="release-check"&&skills[0].scope=="workspace");
+        {
+            // Built-in commands win over a skill of the same name, so /skills
+            // says so instead of listing an entry that typing cannot reach.
+            const std::string plan_dir=std::string(a.root)+"/.deskcode/skills/plan";
+            CHECK(!mkdirs(plan_dir.c_str(),0700));
+            const char *plan_md="---\nname: plan\ndescription: Team planning checklist.\n---\nSteps\n";
+            CHECK(!atomic_file((plan_dir+"/SKILL.md").c_str(),plan_md,strlen(plan_md),0600));
+            const std::string listing=skills_listing(a);
+            CHECK(listing.find("/plan (workspace)")!=std::string::npos);
+            CHECK(listing.find("输入 /plan 会执行内置指令")!=std::string::npos);
+            CHECK(listing.find("输入 /release-check")==std::string::npos);
+            CHECK(reserved_slash_command("plan")&&reserved_slash_command("undo")&&!reserved_slash_command("release-check"));
+            fs::remove_all(fs_path(plan_dir));
+        }
         JsonPtr tools(schemas(&a));
         bool has_skill_tool=false;
         for(size_t i=0;i<alen(tools.get());i++)has_skill_tool|=!strcmp(sget(get(at(tools.get(),i),"function"),"name"),"skill");
@@ -4520,6 +5005,56 @@ static void test_plan_rewind_session(){
     app_cleanup(&a);
 }
 static void test_v1_18_features(){
+    // Notifications keep Chinese text whole: a title ending in a CJK character
+    // must not fall back to "DeskCode", and the length limit cuts between
+    // characters rather than inside one.
+    {
+        App a=fresh();
+        const std::string capture=std::string(a.root)+"/notify-utf8.jsonl";
+        setenv("DESK_NOTIFY_CAPTURE",capture.c_str(),1);
+        std::string body;
+        while(body.size()<300)body+="修复登录页面\n";
+        notify_user_event(a,"DeskCode 任务已完成",body.c_str());
+        notify_user_event(a,"bad \xe4\xb8 bytes\x80 ok","é");
+        unsetenv("DESK_NOTIFY_CAPTURE");
+        char *raw=read_bytes(capture.c_str(),8192,nullptr);
+        CHECK(raw!=nullptr);
+        std::string text=raw?raw:"";free(raw);
+        const size_t split=text.find('\n');
+        JsonPtr first(json_tokener_parse(text.substr(0,split).c_str()));
+        JsonPtr second(json_tokener_parse(text.substr(split+1).c_str()));
+        CHECK(!strcmp(sget(first.get(),"title"),"DeskCode 任务已完成"));
+        const std::string got=sget(first.get(),"body");
+        CHECK(got.size()<=240&&got.size()>=234&&valid_utf8(got));
+        CHECK(got.starts_with("修复登录页面 修复登录页面"));
+        CHECK(!strcmp(sget(second.get(),"title"),"bad  bytes ok"));
+        CHECK(!strcmp(sget(second.get(),"body"),"é"));
+        app_cleanup(&a);
+    }
+    // Requests over 1 MB go out without "Expect: 100-continue": this server,
+    // like many local model servers, never answers it, and libcurl would wait
+    // a full second before sending the body.
+    {
+        App a=fresh();
+        json_object_put(a.config);
+        a.config=config("big-request","openai");
+        J *big=obj();
+        put(big,"role",str("user"));
+        put(big,"content",str(std::string(1200000,'a').c_str()));
+        add(a.messages,big);
+        const std::string reply=model_reply(nullptr,"big ok");
+        const char *responses[]={reply.c_str()};
+        pid_t server=fake_server(&a,responses,1);
+        const double started=monotime();
+        JsonPtr result(api_complete(&a,a.config,a.messages,nullptr));
+        const double took=monotime()-started;
+        server_done(server);
+        CHECK(result&&!strcmp(sget(result.get(),"content"),"big ok"));
+        CHECK(took<0.8);
+        JsonPtr request(capture(&a,0));
+        CHECK(request&&!get(request.get(),"expect"));
+        app_cleanup(&a);
+    }
     // 1. Cross-platform sandbox backend + kernel network isolation (--no-net / sandbox_no_net).
     {
         App a=fresh();a.yes=true;
@@ -4904,6 +5439,48 @@ static void test_v1_18_features(){
         CHECK(notif_txt.find("DeskCode")!=std::string::npos&&notif_txt.find('\n')!=std::string::npos);
 
         kill(spid,SIGTERM);int sst=0;waitpid(spid,&sst,0);
+
+        // Without a token, only requests addressed to loopback are served: a
+        // DNS-rebinding page sends its own domain as Host and gets 403.
+        {
+            const std::string open_port_file=std::string(a.root)+"/serve-open.port";
+            pid_t opid=fork();CHECK(opid>=0);
+            if(opid==0){
+                execl("./build/desk","desk","--workspace",a.root,"serve","--port","0","--port-file",open_port_file.c_str(),static_cast<char *>(nullptr));
+                _exit(127);
+            }
+            int oport=0;
+            for(int i=0;i<100&&oport<=0;i++){
+                char *p=read_bytes(open_port_file.c_str(),32,nullptr);
+                if(p){oport=atoi(p);free(p);}
+                if(oport<=0)usleep(25000);
+            }
+            CHECK(oport>0);
+            auto get_with_host=[&](const char *path,const char *host_header,long &code_out){
+                CurlHandle h(curl_easy_init());std::string out;
+                HttpHeaders hdrs;if(host_header)hdrs.append(host_header);
+                auto wr=+[](char *ptr,size_t sz,size_t n,void *ud)->size_t{static_cast<std::string *>(ud)->append(ptr,sz*n);return sz*n;};
+                curl_easy_setopt(h.get(),CURLOPT_URL,("http://127.0.0.1:"+std::to_string(oport)+path).c_str());
+                curl_easy_setopt(h.get(),CURLOPT_HTTPHEADER,hdrs.get());
+                curl_easy_setopt(h.get(),CURLOPT_WRITEFUNCTION,wr);
+                curl_easy_setopt(h.get(),CURLOPT_WRITEDATA,&out);
+                CHECK(curl_easy_perform(h.get())==CURLE_OK);
+                curl_easy_getinfo(h.get(),CURLINFO_RESPONSE_CODE,&code_out);
+                return out;
+            };
+            long oc=0;
+            std::string listed=get_with_host("/api/sessions",nullptr,oc);
+            CHECK(oc==200&&listed.find("sess-1")!=std::string::npos);
+            (void)get_with_host("/api/sessions",("Host: localhost:"+std::to_string(oport)).c_str(),oc);
+            CHECK(oc==200);
+            for(const char *evil:{"Host: attacker.example:","Host: 127.0.0.1.attacker.example:","Host: localhost:1"}){
+                std::string header=evil;
+                if(header.back()==':')header+=std::to_string(oport);
+                std::string body=get_with_host("/api/sessions/sess-1",header.c_str(),oc);
+                CHECK(oc==403&&body.find("sess-1")==std::string::npos);
+            }
+            kill(opid,SIGTERM);int ost=0;waitpid(opid,&ost,0);
+        }
         stop_lm=true;if(lm_thr.joinable())lm_thr.join();close(lm);
         app_cleanup(&a);
     }
@@ -5074,10 +5651,1197 @@ static void test_cpp_optimizations(){
         app_cleanup(&a);
     }
 }
+static void test_session_events(){
+    using namespace session_events;
+    // Line diffs: counts and unified hunks, including a missing final newline.
+    {
+        const auto stat=diff_stat("a\nb\nc\n","a\nB\nc\nd\n");
+        CHECK(stat.added==2&&stat.removed==1);
+        const std::string diff=unified_diff("a\nb\nc\n","a\nB\nc\nd\n","f.txt");
+        CHECK(diff=="--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,4 @@\n a\n-b\n+B\n c\n+d\n");
+        CHECK(unified_diff("","x\ny\n","new.txt",false,true)=="--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+x\n+y\n");
+        CHECK(unified_diff("keep\n","keep","n.txt")=="--- a/n.txt\n+++ b/n.txt\n@@ -1,1 +1,1 @@\n-keep\n+keep\n\\ No newline at end of file\n");
+        CHECK(diff_stat("same\n","same\n").added==0&&diff_stat("same\n","same\n").removed==0);
+        CHECK(unified_diff(std::string("a\0b",3),"ab","bin").find("Binary files differ")!=std::string::npos);
+        // Far-apart changes become separate hunks; close ones merge.
+        std::string before,after;
+        for(int i=1;i<=30;i++){before+="line"+std::to_string(i)+"\n";after+=(i==2||i==28?"LINE":"line")+std::to_string(i)+"\n";}
+        const std::string split=unified_diff(before,after,"long.txt");
+        CHECK(split.find("@@ -1,5 +1,5 @@")!=std::string::npos&&split.find("@@ -25,6 +25,6 @@")!=std::string::npos);
+        bool truncated=false;
+        CHECK(unified_diff(before,after,"long.txt",true,true,3,80,&truncated).find("Diff truncated")!=std::string::npos&&truncated);
+        // Many scattered edits still give exact counts.
+        std::string many_before,many_after;
+        for(int i=0;i<3000;i++){many_before+=std::to_string(i)+"\n";many_after+=(i%7==0?"x":"")+std::to_string(i)+"\n";}
+        const auto many=diff_stat(many_before,many_after);
+        CHECK(many.added==429&&many.removed==429);
+    }
+    CHECK(strip_ansi("\033[38;5;174m- old\033[0m\n\033]8;;x\aok")=="- old\nok");
+    CHECK(clip("one\ntwo",80)=="one two");
+    CHECK(!strcmp(tool_kind("write_file"),"edit")&&!strcmp(risk_class("web_fetch",0),"network")&&!strcmp(risk_class("desktop_action",0),"desktop"));
+    {
+        JsonPtr options(permission_options(static_cast<int>(Operation::Shell)));
+        CHECK(alen(options.get())==3&&!strcmp(sget(at(options.get(),1),"optionId"),"allow_always"));
+        JsonPtr plain(permission_options(static_cast<int>(Operation::Other)));
+        CHECK(alen(plain.get())==2);
+    }
+    // History messages as display entries, with tool outcomes.
+    {
+        JsonPtr messages(json_tokener_parse(R"([{"role":"user","content":"hi","_turn":"t1"},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]},
+            {"role":"tool","tool_call_id":"c1","content":"{\"error\":\"missing\"}"},
+            {"role":"assistant","content":"done"}])"));
+        JsonPtr entries(transcript_entries(messages.get()));
+        CHECK(alen(entries.get())==3);
+        CHECK(!strcmp(sget(at(entries.get(),0),"turn_id"),"t1"));
+        CHECK(!strcmp(sget(at(entries.get(),1),"title"),"Read a.txt")&&!strcmp(sget(at(entries.get(),1),"status"),"failed"));
+        CHECK(!strcmp(sget(at(entries.get(),2),"text"),"done"));
+    }
+    // A terminal worker leaves a conversation that desk serve holds alone,
+    // and this terminal's own workers do not count as someone else.
+    {
+        App a=fresh();json_object_put(a.config);a.config=config("lock-worker","openai");
+        char cid[33];id_string(cid);
+        CHECK(history_save(a,cid,"Locked",a.config,false,"ask"));
+        CHECK(conversation_user(a,cid).empty());
+        {
+            ConversationLock held;
+            CHECK(held.acquire(a,cid,"serve"));
+            CHECK(conversation_user(a,cid)=="serve");
+            Tasks jobs("./build/desk");
+            a.conversation_id=cid;
+            a.conversation_worker=true;
+            const int id=jobs.start(a,"continue here");
+            CHECK(id>0&&await_state(jobs,id,"失败",20));
+            CHECK(jobs.output(id).find(conversation_busy_text("serve"))!=std::string::npos);
+            JsonPtr record(history_read(a,cid));
+            CHECK(!record||alen(get(record.get(),"transcript"))==0);
+            a.conversation_id.clear();
+            a.conversation_worker=false;
+        }
+        int ready[2],release[2];CHECK(!pipe(ready)&&!pipe(release));
+        pid_t worker=fork();CHECK(worker>=0);
+        if(!worker){
+            close(ready[0]);close(release[1]);
+            ConversationLock mine;
+            if(!mine.acquire(a,cid,"terminal",static_cast<long long>(getppid())))_exit(1);
+            if(write(ready[1],"r",1)!=1)_exit(1);
+            char wait_byte;
+            while(read(release[0],&wait_byte,1)>0){}
+            _exit(0);
+        }
+        close(ready[1]);close(release[0]);
+        char byte=0;CHECK(read(ready[0],&byte,1)==1&&byte=='r');
+        CHECK(conversation_user(a,cid,current_process_id()).empty());
+        CHECK(conversation_user(a,cid,0)=="terminal");
+        close(ready[0]);close(release[1]);
+        int status=0;CHECK(waitpid(worker,&status,0)==worker&&WIFEXITED(status)&&WEXITSTATUS(status)==0);
+        CHECK(conversation_user(a,cid).empty());
+        app_cleanup(&a);
+    }
+    // Streamed Anthropic thinking reaches the observer and goes back to the
+    // API unchanged, signature included, ahead of the tool call it led to.
+    {
+        App a=fresh();json_object_put(a.config);a.config=config("thinking-stream","anthropic");
+        const std::string first=
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n"
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"weigh \"}}\n\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"options\"}}\n\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-abc\"}}\n\n"
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}}\n\n"
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"write_file\",\"input\":{}}}\n\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"thought.txt\\\",\\\"content\\\":\\\"ok\\\",\\\"expected_sha256\\\":null}\"}}\n\n"
+            "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n"
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\n"
+            "data: {\"type\":\"message_stop\"}\n\n";
+        const char *done=R"({"stop_reason":"end_turn","content":[{"type":"text","text":"THINK_OK"}]})";
+        const char *responses[]={first.c_str(),done};
+        pid_t server=fake_server(&a,responses,2);
+        std::string thoughts;
+        a.reasoning_observer=[&](const std::string &part){thoughts+=part;};
+        CHECK(run_task(&a,"write a file")==0);
+        a.reasoning_observer=nullptr;
+        server_done(server);
+        CHECK(thoughts=="weigh options");
+        JsonPtr second(capture(&a,1));
+        J *messages=get(get(second.get(),"body"),"messages"),*assistant=nullptr;
+        for(size_t i=0;i<alen(messages);i++)if(!strcmp(sget(at(messages,i),"role"),"assistant"))assistant=at(messages,i);
+        J *blocks=get(assistant,"content");
+        CHECK(alen(blocks)==3);
+        CHECK(!strcmp(sget(at(blocks,0),"type"),"thinking")&&!strcmp(sget(at(blocks,0),"thinking"),"weigh options")&&!strcmp(sget(at(blocks,0),"signature"),"sig-abc"));
+        CHECK(!strcmp(sget(at(blocks,1),"type"),"redacted_thinking")&&!strcmp(sget(at(blocks,1),"data"),"opaque"));
+        CHECK(!strcmp(sget(at(blocks,2),"type"),"tool_use")&&!strcmp(sget(get(at(blocks,2),"input"),"path"),"thought.txt"));
+        app_cleanup(&a);
+    }
+}
+
+namespace {
+struct SseEvent {std::uint64_t id=0;std::string name;JsonPtr data;};
+// Collects one session's server-sent events on a thread.
+struct SseCollector {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<SseEvent> events;
+    std::string buffer,name,data;
+    std::uint64_t id=0;
+    std::atomic<bool> stop{false};
+    std::thread thread;
+    void start(const std::string &url,const std::string &token,const std::string &last_id=""){
+        thread=std::thread([this,url,token,last_id]{
+            CurlHandle h(curl_easy_init());
+            HttpHeaders headers;
+            headers.append("Authorization: Bearer "+token);
+            if(!last_id.empty())headers.append("Last-Event-ID: "+last_id);
+            auto writer=+[](char *ptr,size_t size,size_t count,void *user)->size_t{
+                auto *self=static_cast<SseCollector *>(user);
+                std::lock_guard lock(self->mutex);
+                self->buffer.append(ptr,size*count);
+                for(size_t end;(end=self->buffer.find('\n'))!=std::string::npos;){
+                    std::string line=self->buffer.substr(0,end);
+                    self->buffer.erase(0,end+1);
+                    if(line.empty()){
+                        if(!self->name.empty()){
+                            SseEvent event;event.id=self->id;event.name=self->name;event.data.reset(json_tokener_parse(self->data.c_str()));
+                            self->events.push_back(std::move(event));
+                            self->cv.notify_all();
+                        }
+                        self->name.clear();self->data.clear();
+                    }else if(line.starts_with("id: "))self->id=strtoull(line.c_str()+4,nullptr,10);
+                    else if(line.starts_with("event: "))self->name=line.substr(7);
+                    else if(line.starts_with("data: "))self->data+=line.substr(6);
+                }
+                return size*count;
+            };
+            auto progress=+[](void *user,curl_off_t,curl_off_t,curl_off_t,curl_off_t)->int{return static_cast<SseCollector *>(user)->stop.load()?1:0;};
+            curl_easy_setopt(h.get(),CURLOPT_URL,url.c_str());
+            curl_easy_setopt(h.get(),CURLOPT_HTTPHEADER,headers.get());
+            curl_easy_setopt(h.get(),CURLOPT_WRITEFUNCTION,writer);
+            curl_easy_setopt(h.get(),CURLOPT_WRITEDATA,this);
+            curl_easy_setopt(h.get(),CURLOPT_XFERINFOFUNCTION,progress);
+            curl_easy_setopt(h.get(),CURLOPT_XFERINFODATA,this);
+            curl_easy_setopt(h.get(),CURLOPT_NOPROGRESS,0L);
+            curl_easy_setopt(h.get(),CURLOPT_TIMEOUT,120L);
+            curl_easy_perform(h.get());
+        });
+    }
+    // Waits until pred holds for some event; returns its index or -1.
+    int wait(const std::function<bool(const SseEvent &)> &pred,double seconds=20,size_t from=0){
+        std::unique_lock lock(mutex);
+        const auto until=std::chrono::steady_clock::now()+std::chrono::duration<double>(seconds);
+        for(;;){
+            for(size_t i=from;i<events.size();i++)if(pred(events[i]))return static_cast<int>(i);
+            if(cv.wait_until(lock,until)==std::cv_status::timeout){
+                for(size_t i=from;i<events.size();i++)if(pred(events[i]))return static_cast<int>(i);
+                return -1;
+            }
+        }
+    }
+    size_t size(){std::lock_guard lock(mutex);return events.size();}
+    void finish(){stop=true;if(thread.joinable())thread.join();}
+    ~SseCollector(){finish();}
+};
+bool is_update(const SseEvent &event,const char *kind){
+    return event.name=="update"&&!strcmp(sget(get(event.data.get(),"update"),"sessionUpdate"),kind);
+}
+}
+
+static void test_serve_v2(){
+    App a=fresh();
+    json_object_put(a.config);a.config=config("serve-v2","openai");
+    int lm=socket(AF_INET,SOCK_STREAM,0);CHECK(lm>=0);
+    sockaddr_in lma{};lma.sin_family=AF_INET;lma.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    CHECK(!bind(lm,reinterpret_cast<sockaddr *>(&lma),sizeof lma));
+    socklen_t lml=sizeof lma;CHECK(!getsockname(lm,reinterpret_cast<sockaddr *>(&lma),&lml));
+    CHECK(!listen(lm,8));
+    const std::string model_host="http://127.0.0.1:"+std::to_string(ntohs(lma.sin_port));
+    put(a.config,"base_url",str((model_host+"/v1").c_str()));
+    CHECK(!save_config(&a,a.config));
+    {
+        // Secrets that no response may carry; disabled so nothing starts.
+        JsonPtr servers(json_tokener_parse(R"({"local":{"command":"/bin/false","args":["--secret-arg-value"],"env":{"SECRET_TOKEN":"mcp-env-secret"},"disabled":true},
+            "remote":{"url":"https://mcp.example.com/path?key=urlquerysecret","headers":{"Authorization":"Bearer mcp-header-secret"},"disabled":true}})"));
+        CHECK(mcp_save(a,servers.get()));
+    }
+    static const unsigned char tiny_png[]={
+        0x89,'P','N','G',0x0d,0x0a,0x1a,0x0a,
+        0x00,0x00,0x00,0x0d,'I','H','D','R',0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,
+        0x08,0x02,0x00,0x00,0x00,0x90,0x77,0x53,0xde,0x00,0x00,0x00,0x00,'I','E','N','D',0xae,0x42,0x60,0x82
+    };
+
+    // Scripted model: the marker in the latest request decides the reply.
+    std::mutex bodies_mutex;
+    std::vector<std::string> bodies;
+    // Authorization headers of model-list requests ("" when none was sent).
+    std::vector<std::string> list_auth;
+    std::atomic<bool> stop_lm{false};
+    std::thread lm_thr([&]{
+        int calls=0;
+        while(!stop_lm){
+            pollfd pfd{lm,POLLIN,0};
+            if(poll(&pfd,1,40)<=0)continue;
+            int c=accept(lm,nullptr,nullptr);if(c<0)continue;
+            FILE *fp=fdopen(c,"r+");if(!fp){close(c);continue;}
+            char *line=nullptr;size_t cap=0;long clen=0;
+            std::string request_line,auth;
+            if(getline(&line,&cap,fp)>0){
+                request_line=line;
+                while(getline(&line,&cap,fp)>0&&strcmp(line,"\r\n")&&strcmp(line,"\n")){
+                    if(!strncasecmp(line,"Content-Length:",15))clen=strtol(line+15,nullptr,10);
+                    if(!strncasecmp(line,"Authorization:",14))auth=line+14;
+                }
+            }
+            free(line);
+            if(request_line.starts_with("GET ")&&request_line.find("/models")!=std::string::npos){
+                {std::lock_guard lock(bodies_mutex);list_auth.push_back(auth);}
+                const std::string list=R"({"data":[{"id":"listed-model","context_length":131072},{"id":"other-model"}]})";
+                fprintf(fp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n%s",list.size(),list.c_str());
+                fflush(fp);fclose(fp);
+                continue;
+            }
+            std::string body(clen>0&&clen<8000000?static_cast<size_t>(clen):0,'\0');
+            if(!body.empty()&&fread(body.data(),1,body.size(),fp)!=body.size()){fclose(fp);continue;}
+            {std::lock_guard lock(bodies_mutex);bodies.push_back(body);}
+            JsonPtr request(json_tokener_parse(body.c_str()));
+            J *messages=get(request.get(),"messages");
+            const bool after_tool=alen(messages)&&!strcmp(sget(at(messages,alen(messages)-1),"role"),"tool");
+            std::string latest,first;
+            for(size_t i=0;i<alen(messages);i++){
+                J *m=at(messages,i);
+                if(strcmp(sget(m,"role"),"user"))continue;
+                latest=json_object_to_json_string_ext(m,JSON_C_TO_STRING_PLAIN);
+                if(first.empty())first=latest;
+            }
+            std::string text,tool,tool_args,reasoning;
+            bool hung_up=false;
+            auto has=[&](const char *marker){return latest.find(marker)!=std::string::npos;};
+            const std::string model_name=sget(request.get(),"model");
+            std::string system_text;
+            for(size_t i=0;i<alen(messages);i++)if(!strcmp(sget(at(messages,i),"role"),"system"))system_text=sget(at(messages,i),"content");
+            if(model_name=="member-model"||model_name=="member-chat"){
+                // A member: whom it plays comes from its system prompt, the
+                // request from the last user line of the transcript it reads.
+                // serve may speak either language.
+                size_t user_at=latest.rfind("[User] ");
+                if(const size_t zh=latest.rfind("[用户] ");zh!=std::string::npos&&(user_at==std::string::npos||zh>user_at))user_at=zh;
+                const std::string current=user_at==std::string::npos?latest:latest.substr(user_at);
+                auto asks=[&](const char *marker){return current.find(marker)!=std::string::npos;};
+                const std::string speaker=system_text.substr(0,system_text.find('\n'));
+                if(speaker.find("Builder")!=std::string::npos){
+                    if(asks("BUILD_IT")){if(after_tool)text="BUILT";else{tool="write_file";tool_args=R"({"path":"member-built.txt","content":"built\n","expected_sha256":null})";}}
+                    else text="BUILDER_SAYS";
+                }else if(speaker.find("Reviewer")!=std::string::npos){
+                    if(asks("SLOW_MEMBER")){
+                        // Answers late, unless the caller hangs up first.
+                        for(int i=0;i<60&&!hung_up;i++){
+                            pollfd wait{c,POLLIN,0};
+                            char byte=0;
+                            if(poll(&wait,1,50)>0&&recv(c,&byte,1,MSG_PEEK|MSG_DONTWAIT)<=0)hung_up=true;
+                        }
+                        text="REVIEWER_LATE";
+                    }
+                    else if(asks("WRITE_ATTEMPT")){if(after_tool)text="REVIEWER_BLOCKED";else{tool="write_file";tool_args=R"({"path":"member.txt","content":"x\n","expected_sha256":null})";}}
+                    else text="REVIEWER_SAYS";
+                }else text=asks("ASK_TESTER")?"TESTER_SAYS @Reviewer":"TESTER_SAYS";
+            }
+            else if(has("Summarize this conversation"))text="SUMMARY_OF_WORK";
+            else if(first.find("research subagent")!=std::string::npos)text="SUB_FINDINGS";
+            else if(has("EDIT_FLOW")){if(after_tool)text="EDIT_DONE";else{tool="write_file";tool_args=R"({"path":"v2.txt","content":"alpha\n","expected_sha256":null})";}}
+            else if(has("DENY_FLOW")){if(after_tool)text="ADJUSTED";else{tool="run_shell";tool_args=R"({"command":"touch denied.txt"})";}}
+            else if(has("THINK_FLOW")){reasoning="pondering deeply";text="THOUGHT_DONE";}
+            else if(has("SLOW_FLOW")){if(after_tool)text="SLOW_DONE";else{tool="run_shell";tool_args=R"({"command":"sleep 2"})";}}
+            else if(has("SUB_FLOW")){if(after_tool)text="SUB_DONE";else{tool="delegate_task";tool_args=R"({"agent":"research","prompt":"look around"})";}}
+            else if(has("ATTACH_FLOW"))text=has("image_url")&&has("referenced_file")?"SAW_IMAGE":"NO_IMAGE";
+            else text="OK";
+            if(hung_up){fclose(fp);continue;}
+            const std::string call_id="call-"+std::to_string(++calls);
+            std::string resp,type;
+            if(bget(request.get(),"stream")){
+                type="text/event-stream";
+                auto chunk=[&](J *delta,const char *finish){
+                    JsonPtr event(obj());
+                    J *choices=arr(),*choice=obj();
+                    put(choice,"index",json_object_new_int(0));
+                    put(choice,"delta",delta);
+                    if(finish)put(choice,"finish_reason",str(finish));
+                    add(choices,choice);
+                    put(event.get(),"choices",choices);
+                    if(finish)put(event.get(),"usage",json_tokener_parse(R"({"prompt_tokens":20,"completion_tokens":5,"total_tokens":25})"));
+                    resp+="data: "+std::string(json_object_to_json_string_ext(event.get(),JSON_C_TO_STRING_PLAIN))+"\n\n";
+                };
+                if(!reasoning.empty()){J *d=obj();put(d,"reasoning_content",str(reasoning.c_str()));chunk(d,nullptr);}
+                if(!text.empty()){J *d=obj();put(d,"content",str(text.c_str()));chunk(d,nullptr);}
+                if(!tool.empty()){
+                    J *d=obj(),*calls_arr=arr(),*call=obj(),*fn=obj();
+                    put(call,"index",json_object_new_int(0));put(call,"id",str(call_id.c_str()));put(call,"type",str("function"));
+                    put(fn,"name",str(tool.c_str()));put(fn,"arguments",str(tool_args.c_str()));put(call,"function",fn);
+                    add(calls_arr,call);put(d,"tool_calls",calls_arr);chunk(d,nullptr);
+                }
+                chunk(obj(),tool.empty()?"stop":"tool_calls");
+                resp+="data: [DONE]\n\n";
+            }else{
+                type="application/json";
+                JsonPtr out(obj());
+                J *choices=arr(),*choice=obj(),*message=obj();
+                put(message,"role",str("assistant"));
+                put(message,"content",text.empty()?nullptr:str(text.c_str()));
+                if(!tool.empty()){
+                    J *calls_arr=arr(),*call=obj(),*fn=obj();
+                    put(call,"id",str(call_id.c_str()));put(call,"type",str("function"));
+                    put(fn,"name",str(tool.c_str()));put(fn,"arguments",str(tool_args.c_str()));put(call,"function",fn);
+                    add(calls_arr,call);put(message,"tool_calls",calls_arr);
+                }
+                put(choice,"message",message);
+                put(choice,"finish_reason",str(tool.empty()?"stop":"tool_calls"));
+                add(choices,choice);
+                put(out.get(),"choices",choices);
+                put(out.get(),"usage",json_tokener_parse(R"({"prompt_tokens":20,"completion_tokens":5,"total_tokens":25})"));
+                resp=json_object_to_json_string_ext(out.get(),JSON_C_TO_STRING_PLAIN);
+            }
+            fprintf(fp,"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n%s",type.c_str(),resp.size(),resp.c_str());
+            fflush(fp);fclose(fp);
+        }
+    });
+    auto model_saw=[&](const char *needle){
+        std::lock_guard lock(bodies_mutex);
+        return std::any_of(bodies.begin(),bodies.end(),[&](const std::string &b){return b.find(needle)!=std::string::npos;});
+    };
+
+    const std::string token="tok-v2-secret-value";
+    auto start_serve=[&](const std::string &tag,int &port)->pid_t{
+        const std::string port_file=std::string(a.root)+"/serve-"+tag+".port";
+        const std::string log_file=std::string(a.root)+"/serve-"+tag+".log";
+        pid_t pid=fork();CHECK(pid>=0);
+        if(!pid){
+            int log=open(log_file.c_str(),O_CREAT|O_WRONLY|O_TRUNC,0600);
+            if(log>=0){dup2(log,2);close(log);}
+            setenv("DESK_SERVE_TOKEN",token.c_str(),1);
+            execl("./build/desk","desk","--no-sandbox","--lang","en","--workspace",a.root,"serve","--port","0","--port-file",port_file.c_str(),static_cast<char *>(nullptr));
+            _exit(127);
+        }
+        port=0;
+        for(int i=0;i<200&&port<=0;i++){
+            char *p=read_bytes(port_file.c_str(),32,nullptr);
+            if(p){port=atoi(p);free(p);}
+            if(port<=0)usleep(25000);
+        }
+        CHECK(port>0);
+        return pid;
+    };
+    int port=0;
+    pid_t spid=start_serve("one",port);
+    std::string base="http://127.0.0.1:"+std::to_string(port);
+    auto http=[&](const char *method,const std::string &path,const std::string &payload,long &code)->std::string{
+        CurlHandle h(curl_easy_init());std::string out;
+        HttpHeaders hdrs;
+        hdrs.append("Authorization: Bearer "+token);
+        hdrs.append("Content-Type: application/json");
+        auto wr=+[](char *ptr,size_t sz,size_t n,void *ud)->size_t{static_cast<std::string *>(ud)->append(ptr,sz*n);return sz*n;};
+        curl_easy_setopt(h.get(),CURLOPT_URL,(base+path).c_str());
+        curl_easy_setopt(h.get(),CURLOPT_HTTPHEADER,hdrs.get());
+        curl_easy_setopt(h.get(),CURLOPT_WRITEFUNCTION,wr);
+        curl_easy_setopt(h.get(),CURLOPT_WRITEDATA,&out);
+        curl_easy_setopt(h.get(),CURLOPT_TIMEOUT,120L);
+        if(strcmp(method,"GET"))curl_easy_setopt(h.get(),CURLOPT_CUSTOMREQUEST,method);
+        if(!strcmp(method,"POST")||!strcmp(method,"PATCH")){
+            curl_easy_setopt(h.get(),CURLOPT_POSTFIELDS,payload.c_str());
+            curl_easy_setopt(h.get(),CURLOPT_POSTFIELDSIZE,static_cast<long>(payload.size()));
+        }
+        CHECK(curl_easy_perform(h.get())==CURLE_OK);
+        curl_easy_getinfo(h.get(),CURLINFO_RESPONSE_CODE,&code);
+        return out;
+    };
+    auto json_of=[](const std::string &text){JsonPtr doc(json_tokener_parse(text.c_str()));CHECK(doc);return doc;};
+    long code=0;
+
+    JsonPtr health=json_of(http("GET","/api/health","",code));
+    CHECK(code==200&&iget(health.get(),"protocol",0)==2);
+    CHECK(json_object_to_json_string(get(health.get(),"capabilities"))!=nullptr&&std::string(json_object_to_json_string(get(health.get(),"capabilities"))).find("events.replay")!=std::string::npos);
+
+    http("POST","/api/sessions",R"({"profile":"no-such-profile"})",code);
+    CHECK(code==400);
+    http("POST","/api/sessions",R"({"cwd":"/no/such/dir"})",code);
+    CHECK(code==400);
+    JsonPtr created=json_of(http("POST","/api/sessions",R"({"mode":"ask","profile":"serve-v2"})",code));
+    CHECK(code==201);
+    J *session=get(created.get(),"session");
+    const std::string sid=sget(session,"id"),cid=sget(session,"conversation_id");
+    CHECK(history_valid_id(cid)&&!bget(session,"saved")&&!strcmp(sget(session,"workspace"),a.root));
+    // Nothing is saved before the first request.
+    {JsonPtr none(history_meta(a,cid));CHECK(!none);}
+
+    SseCollector events;
+    events.start(base+"/api/sessions/"+sid+"/events",token);
+    CHECK(events.wait([](const SseEvent &e){return e.name=="snapshot";})>=0);
+    auto wait_done=[&](const std::string &turn,const char *status="completed"){
+        const int at_done=events.wait([&](const SseEvent &e){return e.name=="turn_done"&&turn==sget(e.data.get(),"turn_id");},30);
+        CHECK(at_done>=0);
+        std::lock_guard lock(events.mutex);
+        if(strcmp(sget(events.events[static_cast<size_t>(at_done)].data.get(),"status"),status))
+            fprintf(stderr,"turn %s ended %s: %s\n",turn.c_str(),sget(events.events[static_cast<size_t>(at_done)].data.get(),"status"),sget(events.events[static_cast<size_t>(at_done)].data.get(),"error"));
+        CHECK(!strcmp(sget(events.events[static_cast<size_t>(at_done)].data.get(),"status"),status));
+        return at_done;
+    };
+    auto prompt=[&](const std::string &body)->std::string{
+        JsonPtr accepted=json_of(http("POST","/api/sessions/"+sid+"/prompt",body,code));
+        CHECK(code==202&&history_valid_id(sget(accepted.get(),"turn_id")));
+        return sget(accepted.get(),"turn_id");
+    };
+    auto message_text=[&](size_t from){
+        std::lock_guard lock(events.mutex);
+        std::string text;
+        for(size_t i=from;i<events.events.size();i++)
+            if(is_update(events.events[i],"agent_message_chunk"))text+=sget(get(get(events.events[i].data.get(),"update"),"content"),"text");
+        return text;
+    };
+
+    // 1. An edit approved with "always allow" switches the session to edit mode.
+    size_t mark=events.size();
+    const std::string t1=prompt(R"({"prompt":"EDIT_FLOW please"})");
+    int found_at=events.wait([](const SseEvent &e){return e.name=="permission_request";},20,mark);
+    CHECK(found_at>=0);
+    std::string rid;
+    {
+        std::lock_guard lock(events.mutex);
+        J *req=events.events[static_cast<size_t>(found_at)].data.get();
+        rid=sget(req,"request_id");
+        CHECK(alen(get(req,"options"))==3&&!strcmp(sget(at(get(req,"options"),1),"optionId"),"allow_always"));
+        CHECK(!strcmp(sget(req,"risk"),"edit")&&!strcmp(sget(req,"kind"),"edit")&&!strcmp(sget(req,"tool"),"write_file"));
+        CHECK(*sget(req,"tool_call_id")&&strstr(sget(req,"preview"),"v2.txt"));
+        CHECK(!strstr(sget(req,"preview"),"\033["));
+    }
+    {
+        JsonPtr snap=json_of(http("GET","/api/sessions/"+sid,"",code));
+        CHECK(code==200&&!strcmp(sget(get(snap.get(),"pending_approval"),"request_id"),rid.c_str()));
+    }
+    http("POST","/api/sessions/"+sid+"/approve",R"({"request_id":")"+rid+R"(","option":"allow_always"})",code);
+    CHECK(code==200);
+    wait_done(t1);
+    {
+        std::lock_guard lock(events.mutex);
+        bool user=false,call=false,diff=false,mode=false,meta=false;
+        std::uint64_t last_id=0;
+        bool increasing=true;
+        for(size_t i=mark;i<events.events.size();i++){
+            const SseEvent &e=events.events[i];
+            if(e.id<=last_id)increasing=false;
+            last_id=e.id;
+            J *d=e.data.get(),*u=get(d,"update");
+            if(e.name=="user_message")user=t1==sget(d,"turn_id")&&!strcmp(sget(d,"text"),"EDIT_FLOW please");
+            if(is_update(e,"tool_call"))call=!strcmp(sget(u,"kind"),"edit")&&!strcmp(sget(u,"title"),"Write v2.txt");
+            if(is_update(e,"tool_call_update")){
+                J *c=at(get(u,"content"),0);
+                diff=!strcmp(sget(c,"type"),"diff")&&!strcmp(sget(c,"newText"),"alpha\n")&&get(c,"oldText")==nullptr
+                    &&json_object_get_int(get(get(u,"_meta"),"added"))==1&&json_object_get_int(get(get(u,"_meta"),"removed"))==0
+                    &&get(get(u,"_meta"),"duration_ms");
+            }
+            if(is_update(e,"current_mode_update"))mode=!strcmp(sget(u,"currentModeId"),"edit");
+            if(e.name=="session_meta"&&bget(d,"saved"))meta=!strcmp(sget(d,"title"),"EDIT_FLOW please")&&cid==sget(d,"conversation_id")&&!strcmp(sget(d,"mode"),"edit");
+        }
+        CHECK(user&&call&&diff&&mode&&meta&&increasing);
+    }
+    CHECK(message_text(mark).find("EDIT_DONE")!=std::string::npos);
+    {
+        char *bytes=read_bytes((std::string(a.root)+"/v2.txt").c_str(),64,nullptr);
+        CHECK(bytes&&!strcmp(bytes,"alpha\n"));free(bytes);
+        JsonPtr meta(history_meta(a,cid));
+        CHECK(meta&&!strcmp(sget(meta.get(),"title"),"EDIT_FLOW please")&&!strcmp(sget(meta.get(),"approval_mode"),"edit"));
+    }
+    {
+        JsonPtr changes=json_of(http("GET","/api/sessions/"+sid+"/changes","",code));
+        J *file=at(get(changes.get(),"files"),0);
+        CHECK(code==200&&alen(get(changes.get(),"files"))==1&&!strcmp(sget(file,"path"),"v2.txt")&&!strcmp(sget(file,"status"),"added"));
+        CHECK(json_object_get_int(get(file,"added"))==1&&json_object_get_int(get(file,"removed"))==0);
+        JsonPtr one=json_of(http("GET","/api/sessions/"+sid+"/changes?path=v2.txt","",code));
+        CHECK(code==200&&strstr(sget(at(get(one.get(),"files"),0),"diff"),"+alpha"));
+        http("GET","/api/sessions/"+sid+"/changes?path=other.txt","",code);
+        CHECK(code==404);
+    }
+
+    // 2. A refusal with a reason reaches the model and the turn goes on.
+    mark=events.size();
+    const std::string t2=prompt(R"({"prompt":"DENY_FLOW now"})");
+    found_at=events.wait([](const SseEvent &e){return e.name=="permission_request";},20,mark);
+    CHECK(found_at>=0);
+    {
+        std::lock_guard lock(events.mutex);
+        J *req=events.events[static_cast<size_t>(found_at)].data.get();
+        rid=sget(req,"request_id");
+        CHECK(!strcmp(sget(req,"risk"),"execute")&&strstr(sget(at(get(req,"options"),1),"name"),"commands"));
+    }
+    http("POST","/api/sessions/"+sid+"/approve",R"({"request_id":")"+rid+R"(","option":"reject","feedback":"use printf instead"})",code);
+    CHECK(code==200);
+    wait_done(t2);
+    CHECK(message_text(mark).find("ADJUSTED")!=std::string::npos);
+    CHECK(model_saw("use printf instead"));
+    CHECK(access((std::string(a.root)+"/denied.txt").c_str(),F_OK)!=0);
+    {
+        std::lock_guard lock(events.mutex);
+        bool resolved=false;
+        for(size_t i=mark;i<events.events.size();i++)
+            if(events.events[i].name=="permission_resolved")resolved=!strcmp(sget(events.events[i].data.get(),"option"),"reject");
+        CHECK(resolved);
+    }
+
+    // 3. Reasoning streams as thought chunks; the id marks a replay point.
+    mark=events.size();
+    const std::string t3=prompt(R"({"prompt":"THINK_FLOW"})");
+    wait_done(t3);
+    std::uint64_t replay_from=0;
+    {
+        std::lock_guard lock(events.mutex);
+        bool thought=false;
+        for(size_t i=mark;i<events.events.size();i++){
+            if(events.events[i].name=="user_message"&&t3==sget(events.events[i].data.get(),"turn_id"))replay_from=events.events[i].id;
+            if(is_update(events.events[i],"agent_thought_chunk"))thought=!strcmp(sget(get(get(events.events[i].data.get(),"update"),"content"),"text"),"pondering deeply");
+        }
+        CHECK(thought&&replay_from>0);
+    }
+
+    // 4. Subagents report their progress.
+    mark=events.size();
+    const std::string t4=prompt(R"({"prompt":"SUB_FLOW"})");
+    wait_done(t4);
+    {
+        std::lock_guard lock(events.mutex);
+        bool started=false,completed=false;
+        for(size_t i=mark;i<events.events.size();i++){
+            if(events.events[i].name!="subagent")continue;
+            J *d=events.events[i].data.get();
+            if(!strcmp(sget(d,"status"),"started"))started=!strcmp(sget(d,"agent"),"research")&&!strcmp(sget(d,"prompt"),"look around");
+            if(!strcmp(sget(d,"status"),"completed"))completed=strstr(sget(d,"summary"),"SUB_FINDINGS")!=nullptr;
+        }
+        CHECK(started&&completed);
+    }
+    CHECK(message_text(mark).find("SUB_DONE")!=std::string::npos);
+
+    // 5. Attachments: an image and a workspace file.
+    mark=events.size();
+    {
+        JsonPtr body(obj());
+        put(body.get(),"prompt",str("ATTACH_FLOW"));
+        J *list=arr(),*image=obj(),*file=obj();
+        char encoded[256]{};
+        EVP_EncodeBlock(reinterpret_cast<unsigned char *>(encoded),tiny_png,sizeof tiny_png);
+        put(image,"type",str("image"));put(image,"data",str(encoded));put(image,"name",str("pixel.png"));
+        put(file,"type",str("file"));put(file,"path",str("v2.txt"));
+        add(list,image);add(list,file);
+        put(body.get(),"attachments",list);
+        const std::string t5=prompt(json_object_to_json_string_ext(body.get(),JSON_C_TO_STRING_PLAIN));
+        wait_done(t5);
+        CHECK(message_text(mark).find("SAW_IMAGE")!=std::string::npos);
+        http("POST","/api/sessions/"+sid+"/prompt",R"({"prompt":"x","attachments":[{"type":"image","data":"bm90IGFuIGltYWdl"}]})",code);
+        CHECK(code==400);
+    }
+
+    // 6. Commands that need an idle session answer 409 while a turn runs.
+    mark=events.size();
+    const std::string t6=prompt(R"({"prompt":"SLOW_FLOW","mode":"full"})");
+    CHECK(events.wait([](const SseEvent &e){return is_update(e,"tool_call")&&!strcmp(sget(get(e.data.get(),"update"),"kind"),"execute");},20,mark)>=0);
+    http("POST","/api/sessions/"+sid+"/rewind",R"({"turn_id":")"+t1+R"("})",code);
+    CHECK(code==409);
+    http("POST","/api/sessions/"+sid+"/compact","{}",code);
+    CHECK(code==409);
+    http("POST","/api/sessions/"+sid+"/model",R"({"profile":"serve-v2"})",code);
+    CHECK(code==409);
+    {
+        JsonPtr listed=json_of(http("GET","/api/sessions","",code));
+        bool running=false;
+        for(size_t i=0;i<alen(get(listed.get(),"sessions"));i++){
+            J *s=at(get(listed.get(),"sessions"),i);
+            if(sid==sget(s,"id"))running=bget(s,"running")&&cid==sget(s,"conversation_id")&&!strcmp(sget(s,"title"),"EDIT_FLOW please");
+        }
+        CHECK(running);
+    }
+    wait_done(t6);
+
+    // 7. A client that reconnects with Last-Event-ID gets what it missed;
+    // one too far behind (or ahead) gets a snapshot.
+    {
+        SseCollector replay;
+        replay.start(base+"/api/sessions/"+sid+"/events",token,std::to_string(replay_from));
+        CHECK(replay.wait([](const SseEvent &e){return is_update(e,"agent_thought_chunk");})>=0);
+        std::lock_guard lock(replay.mutex);
+        CHECK(replay.events[0].name!="snapshot"&&replay.events[0].id==replay_from+1);
+    }
+    {
+        SseCollector fresh_client;
+        fresh_client.start(base+"/api/sessions/"+sid+"/events",token,"999999999");
+        CHECK(fresh_client.wait([](const SseEvent &){return true;})==0);
+        std::lock_guard lock(fresh_client.mutex);
+        CHECK(fresh_client.events[0].name=="snapshot"&&alen(get(fresh_client.events[0].data.get(),"transcript"))>0);
+    }
+
+    // 8. Listings and read-only endpoints carry no secrets.
+    {
+        JsonPtr history=json_of(http("GET","/api/history?workspace="+std::string(a.root),"",code));
+        J *entry=nullptr;
+        for(size_t i=0;i<alen(get(history.get(),"conversations"));i++)
+            if(cid==sget(at(get(history.get(),"conversations"),i),"id"))entry=at(get(history.get(),"conversations"),i);
+        CHECK(code==200&&entry&&!strcmp(sget(entry,"session_id"),sid.c_str()));
+        JsonPtr spaces=json_of(http("GET","/api/workspaces","",code));
+        bool found=false;
+        for(size_t i=0;i<alen(get(spaces.get(),"workspaces"));i++){
+            J *w=at(get(spaces.get(),"workspaces"),i);
+            if(!strcmp(sget(w,"workspace"),a.root))found=json_object_get_int(get(w,"conversations"))==1&&bget(w,"default");
+        }
+        CHECK(found);
+        // Searched with slashes unescaped, so "/bin/false" cannot hide as "\/bin\/false".
+        auto plain=[&](const std::string &text){
+            JsonPtr doc(json_tokener_parse(text.c_str()));
+            CHECK(doc);
+            return std::string(json_object_to_json_string_ext(doc.get(),JSON_C_TO_STRING_PLAIN|JSON_C_TO_STRING_NOSLASHESCAPE));
+        };
+        const std::string providers=plain(http("GET","/api/config/providers","",code));
+        CHECK(code==200&&providers.find("\"serve-v2\"")!=std::string::npos&&providers.find("fake-test-key")==std::string::npos);
+        CHECK(providers.find("\"host\":\""+model_host+"\"")!=std::string::npos);
+        CHECK(providers.find("\"base_url\":\""+model_host+"/v1\"")!=std::string::npos&&providers.find("\"has_key\":true")!=std::string::npos);
+        // Model setup without a terminal (DeskCode Desktop).
+        {
+            JsonPtr presets=json_of(http("GET","/api/config/presets","",code));
+            CHECK(code==200&&alen(get(presets.get(),"presets"))==9);
+            bool ollama=false,generic=false;
+            for(size_t i=0;i<alen(get(presets.get(),"presets"));i++){
+                J *p=at(get(presets.get(),"presets"),i);
+                if(!strcmp(sget(p,"id"),"ollama"))ollama=!bget(p,"needs_key")&&!strcmp(sget(p,"label"),"Ollama (local)");
+                if(!strcmp(sget(p,"id"),"anthropic"))generic=!strcmp(sget(p,"protocol"),"anthropic")&&bget(p,"needs_key");
+            }
+            CHECK(ollama&&generic);
+            const std::string settings_path=std::string(a.config_dir)+"/settings.json";
+            auto settings=[&]{return JsonPtr(json_object_from_file(settings_path.c_str()));};
+            const std::string same_url=model_host+"/v1";
+            const std::string other_url="http://localhost:"+model_host.substr(model_host.rfind(':')+1)+"/v1";
+            // The provider's list, with the saved key for the server it was saved for...
+            JsonPtr listed=json_of(http("POST","/api/config/models",R"({"protocol":"openai","base_url":")"+same_url+R"(","profile":"serve-v2"})",code));
+            CHECK(code==200&&!strcmp(sget(at(get(listed.get(),"models"),0),"id"),"listed-model"));
+            CHECK(json_object_get_int(get(at(get(listed.get(),"models"),0),"reported_context_window"))==131072);
+            // ...but not for another server: without a key nothing is sent.
+            http("POST","/api/config/models",R"({"protocol":"openai","base_url":")"+other_url+R"(","profile":"serve-v2"})",code);
+            CHECK(code==502);
+            http("POST","/api/config/models",R"({"protocol":"openai","base_url":")"+other_url+R"(","api_key":"typed-key"})",code);
+            CHECK(code==200);
+            {
+                std::lock_guard lock(bodies_mutex);
+                CHECK(list_auth.size()==2&&list_auth[0].find("fake-test-key")!=std::string::npos&&list_auth[1].find("typed-key")!=std::string::npos);
+            }
+            http("POST","/api/config/models",R"({"protocol":"other","base_url":")"+same_url+R"("})",code);
+            CHECK(code==400);
+            // Add: the URL is normalized, the key trimmed and never echoed.
+            const std::string added=plain(http("POST","/api/config/providers",R"({"profile":"gui-added","protocol":"openai","base_url":")"+same_url+
+                R"(/chat/completions/","model":"listed-model","api_key":"  gui-secret-key \n","reported_context_window":131072})",code));
+            CHECK(code==200&&added.find("gui-secret-key")==std::string::npos&&added.find("\"base_url\":\""+same_url+"\"")!=std::string::npos);
+            {
+                JsonPtr saved=settings();
+                J *entry=get(get(saved.get(),"profiles"),"gui-added");
+                CHECK(!strcmp(sget(entry,"api_key"),"gui-secret-key")&&iget(entry,"reported_context_window",0)==131072);
+                CHECK(!strcmp(sget(saved.get(),"active_profile"),"serve-v2"));
+                struct stat st{};CHECK(!stat(settings_path.c_str(),&st)&&(st.st_mode&0777)==0600);
+            }
+            http("POST","/api/config/providers",R"({"profile":"gui-added","protocol":"openai","base_url":")"+same_url+R"(","model":"m","api_key":"k"})",code);
+            CHECK(code==409);
+            // Edit without a key keeps it; a new model forgets the old window.
+            http("POST","/api/config/providers",R"({"original":"gui-added","profile":"gui-added","protocol":"openai","base_url":")"+same_url+R"(","model":"other-model"})",code);
+            CHECK(code==200);
+            {
+                JsonPtr saved=settings();
+                J *entry=get(get(saved.get(),"profiles"),"gui-added");
+                CHECK(!strcmp(sget(entry,"api_key"),"gui-secret-key")&&!strcmp(sget(entry,"model"),"other-model")&&!get(entry,"reported_context_window"));
+            }
+            // The key does not follow the configuration to another server.
+            const std::string moved=http("POST","/api/config/providers",R"({"original":"gui-added","profile":"gui-added","protocol":"openai","base_url":")"+other_url+R"(","model":"other-model"})",code);
+            CHECK(code==400&&moved.find("enter the API key again")!=std::string::npos);
+            // Rename and make it the default, then back.
+            http("POST","/api/config/providers",R"({"original":"gui-added","profile":"gui-renamed","protocol":"openai","base_url":")"+same_url+R"(","model":"other-model","make_active":true})",code);
+            CHECK(code==200);
+            {
+                JsonPtr saved=settings();
+                CHECK(!get(get(saved.get(),"profiles"),"gui-added")&&!strcmp(sget(get(get(saved.get(),"profiles"),"gui-renamed"),"api_key"),"gui-secret-key"));
+                CHECK(!strcmp(sget(saved.get(),"active_profile"),"gui-renamed"));
+            }
+            // A session started without a model uses the one set as default
+            // now, not the one serve started with.
+            {
+                JsonPtr made=json_of(http("POST","/api/sessions","{}",code));
+                CHECK(code==201&&!strcmp(sget(get(made.get(),"session"),"profile"),"gui-renamed"));
+                http("DELETE","/api/sessions/"+std::string(sget(get(made.get(),"session"),"id")),"",code);
+                CHECK(code==200);
+            }
+            JsonPtr active=json_of(http("POST","/api/config/active",R"({"profile":"serve-v2"})",code));
+            CHECK(code==200&&!strcmp(sget(active.get(),"active"),"serve-v2"));
+            http("POST","/api/config/active",R"({"profile":"missing"})",code);
+            CHECK(code==404);
+            // A preset that needs no key; incomplete entries are refused.
+            http("POST","/api/config/providers",R"({"profile":"local-llm","preset":"ollama","protocol":"openai","base_url":"http://127.0.0.1:11434/v1","model":"llama3"})",code);
+            CHECK(code==200);
+            CHECK(!strcmp(sget(get(get(settings().get(),"profiles"),"local-llm"),"api_key"),"ollama"));
+            http("POST","/api/config/providers",R"({"profile":"no-model","protocol":"openai","base_url":")"+same_url+R"(","model":"","api_key":"k"})",code);
+            CHECK(code==400);
+            http("POST","/api/config/providers",R"({"profile":"bad name","protocol":"openai","base_url":")"+same_url+R"(","model":"m","api_key":"k"})",code);
+            CHECK(code==400);
+            for(const char *name:{"gui-renamed","local-llm"}){
+                http("DELETE",std::string("/api/config/providers/")+name,"",code);
+                CHECK(code==200);
+            }
+            http("DELETE","/api/config/providers/gui-renamed","",code);
+            CHECK(code==404);
+            JsonPtr after=settings();
+            CHECK(json_object_object_length(get(after.get(),"profiles"))==1&&!strcmp(sget(after.get(),"active_profile"),"serve-v2"));
+        }
+        const std::string mcp=plain(http("GET","/api/mcp/status?session="+sid,"",code));
+        CHECK(code==200&&mcp.find("\"local\"")!=std::string::npos&&mcp.find("\"disabled\"")!=std::string::npos);
+        CHECK(mcp.find("https://mcp.example.com\"")!=std::string::npos);
+        for(const char *secret:{"mcp-env-secret","mcp-header-secret","urlquerysecret","/path","secret-arg-value","/bin/false"})
+            CHECK(mcp.find(secret)==std::string::npos);
+        const std::string commands=plain(http("GET","/api/commands?session="+sid,"",code));
+        CHECK(code==200&&commands.find("\"compact\"")!=std::string::npos);
+        JsonPtr files=json_of(http("GET","/api/sessions/"+sid+"/files?q=v2","",code));
+        CHECK(code==200&&alen(get(files.get(),"files"))==1&&!strcmp(json_object_get_string(at(get(files.get(),"files"),0)),"v2.txt"));
+        JsonPtr git=json_of(http("GET","/api/sessions/"+sid+"/git","",code));
+        CHECK(code==200&&!bget(git.get(),"available"));
+    }
+    // Git panel: changes of a repository, and none from one whose config
+    // would run programs.
+    {
+        const std::string repo=std::string(a.root)+"/repo";
+        CHECK(!mkdirs(repo.c_str(),0700));
+        const std::string setup="cd '"+repo+"' && git init -q && printf 'one\\ntwo\\n' > tracked.txt && git add tracked.txt && "
+            "git -c user.email=t@example.com -c user.name=t commit -qm init && printf 'one\\nTWO\\nthree\\n' > tracked.txt && printf 'n\\n' > fresh.txt";
+        CHECK(system(setup.c_str())==0);
+        JsonPtr made=json_of(http("POST","/api/sessions",R"({"cwd":")"+repo+R"("})",code));
+        CHECK(code==201);
+        const std::string git_sid=sget(get(made.get(),"session"),"id");
+        JsonPtr git=json_of(http("GET","/api/sessions/"+git_sid+"/git","",code));
+        CHECK(code==200&&bget(git.get(),"available"));
+        bool tracked=false,untracked=false;
+        for(size_t i=0;i<alen(get(git.get(),"files"));i++){
+            J *f=at(get(git.get(),"files"),i);
+            if(!strcmp(sget(f,"path"),"tracked.txt"))tracked=!strcmp(sget(f,"worktree"),"M")&&json_object_get_int(get(f,"added"))==2&&json_object_get_int(get(f,"removed"))==1;
+            if(!strcmp(sget(f,"path"),"fresh.txt"))untracked=!strcmp(sget(f,"index"),"?");
+        }
+        CHECK(tracked&&untracked);
+        JsonPtr diff=json_of(http("GET","/api/sessions/"+git_sid+"/git?path=tracked.txt","",code));
+        CHECK(strstr(sget(diff.get(),"diff"),"+TWO")&&strstr(sget(diff.get(),"diff"),"-two"));
+        JsonPtr fresh_diff=json_of(http("GET","/api/sessions/"+git_sid+"/git?path=fresh.txt","",code));
+        CHECK(strstr(sget(fresh_diff.get(),"diff"),"+n"));
+        http("GET","/api/sessions/"+git_sid+"/git?path=../escape","",code);
+        CHECK(code==200);
+        // A workspace below the repository root: paths stay relative to the root.
+        {
+            const std::string sub_setup="cd '"+repo+"' && mkdir -p 'sub dir' && printf 'a\\n' > 'sub dir/in[1].txt' && git add 'sub dir' && "
+                "git -c user.email=t@example.com -c user.name=t commit -qm sub && printf 'b\\n' > 'sub dir/in[1].txt' && printf 'z\\n' > 'sub dir/new.txt'";
+            CHECK(system(sub_setup.c_str())==0);
+            JsonPtr sub_made=json_of(http("POST","/api/sessions",R"({"cwd":")"+repo+R"(/sub dir"})",code));
+            CHECK(code==201);
+            const std::string sub_sid=sget(get(sub_made.get(),"session"),"id");
+            JsonPtr sub_git=json_of(http("GET","/api/sessions/"+sub_sid+"/git","",code));
+            bool listed=false;
+            for(size_t i=0;i<alen(get(sub_git.get(),"files"));i++)listed|=!strcmp(sget(at(get(sub_git.get(),"files"),i),"path"),"sub dir/in[1].txt");
+            CHECK(listed);
+            JsonPtr sub_diff=json_of(http("GET","/api/sessions/"+sub_sid+"/git?path=sub%20dir/in%5B1%5D.txt","",code));
+            CHECK(code==200&&strstr(sget(sub_diff.get(),"diff"),"+b")&&strstr(sget(sub_diff.get(),"diff"),"-a"));
+            JsonPtr sub_new=json_of(http("GET","/api/sessions/"+sub_sid+"/git?path=sub%20dir/new.txt","",code));
+            CHECK(strstr(sget(sub_new.get(),"diff"),"+z"));
+            http("DELETE","/api/sessions/"+sub_sid,"",code);
+            CHECK(code==200);
+        }
+        CHECK(system(("cd '"+repo+"' && git config core.fsmonitor ./monitor.sh").c_str())==0);
+        JsonPtr refused=json_of(http("GET","/api/sessions/"+git_sid+"/git","",code));
+        CHECK(!bget(refused.get(),"available")&&*sget(refused.get(),"reason"));
+        http("DELETE","/api/sessions/"+git_sid,"",code);
+        CHECK(code==200);
+    }
+    // Rename.
+    http("PATCH","/api/sessions/"+sid,R"({"title":"Renamed v2"})",code);
+    CHECK(code==200);
+    {JsonPtr meta(history_meta(a,cid));CHECK(!strcmp(sget(meta.get(),"title"),"Renamed v2"));}
+
+    // 9. Rewind restores files and cuts the conversation; the request comes back.
+    {
+        JsonPtr rewound=json_of(http("POST","/api/sessions/"+sid+"/rewind",R"({"turn_id":")"+t1+R"(","files":true})",code));
+        CHECK(code==200&&!strcmp(sget(rewound.get(),"prompt"),"EDIT_FLOW please"));
+        CHECK(json_object_get_int(get(rewound.get(),"removed_turns"))==6);
+        CHECK(access((std::string(a.root)+"/v2.txt").c_str(),F_OK)!=0);
+        JsonPtr snap=json_of(http("GET","/api/sessions/"+sid,"",code));
+        CHECK(alen(get(snap.get(),"transcript"))==0);
+        JsonPtr record(history_read(a,cid));
+        CHECK(alen(get(record.get(),"context"))==0&&alen(get(record.get(),"transcript"))==0);
+        JsonPtr changes=json_of(http("GET","/api/sessions/"+sid+"/changes","",code));
+        CHECK(alen(get(changes.get(),"files"))==0);
+    }
+    // 10. Compaction keeps the conversation going from a summary.
+    mark=events.size();
+    wait_done(prompt(R"({"prompt":"after rewind"})"));
+    {
+        JsonPtr compacted=json_of(http("POST","/api/sessions/"+sid+"/compact","{}",code));
+        CHECK(code==200&&!strcmp(sget(compacted.get(),"summary"),"SUMMARY_OF_WORK"));
+        CHECK(events.wait([](const SseEvent &e){return e.name=="context_compacted";},10,mark)>=0);
+        JsonPtr record(history_read(a,cid));
+        CHECK(strstr(json_object_to_json_string(get(record.get(),"context")),"SUMMARY_OF_WORK"));
+        JsonPtr switched=json_of(http("POST","/api/sessions/"+sid+"/model",R"({"profile":"no-such-profile"})",code));
+        CHECK(code==404);
+        // Another model takes the conversation over as it is.
+        http("POST","/api/config/providers",R"({"profile":"serve-v2-b","protocol":"openai","base_url":")"+model_host+R"(/v1","model":"model-b","api_key":"key-b"})",code);
+        CHECK(code==200);
+        JsonPtr moved=json_of(http("POST","/api/sessions/"+sid+"/model",R"({"profile":"serve-v2-b"})",code));
+        CHECK(code==200&&!strcmp(sget(moved.get(),"model"),"model-b")&&!bget(moved.get(),"context_reset"));
+        wait_done(prompt(R"({"prompt":"AFTER_SWITCH"})"));
+        CHECK(model_saw("AFTER_SWITCH"));
+        {
+            std::lock_guard lock(bodies_mutex);
+            const auto last=std::find_if(bodies.rbegin(),bodies.rend(),[](const std::string &b){return b.find("AFTER_SWITCH")!=std::string::npos;});
+            CHECK(last!=bodies.rend()&&last->find("SUMMARY_OF_WORK")!=std::string::npos&&last->find("\"model\":\"model-b\"")!=std::string::npos);
+        }
+        JsonPtr after(history_read(a,cid));
+        CHECK(!strcmp(sget(after.get(),"profile"),"serve-v2-b")&&strstr(json_object_to_json_string(get(after.get(),"context")),"AFTER_SWITCH"));
+    }
+    // 15. Members: other AIs join the conversation.
+    {
+        for(const char *profile:{"member-read","member-chat"}){
+            const std::string model=!strcmp(profile,"member-read")?"member-model":"member-chat";
+            http("POST","/api/config/providers",R"({"profile":")"+std::string(profile)+R"(","protocol":"openai","base_url":")"+model_host+R"(/v1","model":")"+model+R"(","api_key":"member-key"})",code);
+            CHECK(code==200);
+        }
+        JsonPtr reviewer=json_of(http("POST","/api/sessions/"+sid+"/members",R"({"name":"Reviewer","profile":"member-read","permission":"read","persona":"Checks the code"})",code));
+        CHECK(code==201&&bget(get(reviewer.get(),"member"),"join"));
+        const std::string reviewer_id=sget(get(reviewer.get(),"member"),"id");
+        JsonPtr tester=json_of(http("POST","/api/sessions/"+sid+"/members",R"({"name":"Tester","profile":"member-chat","permission":"chat","join":false})",code));
+        CHECK(code==201);
+        const std::string tester_id=sget(get(tester.get(),"member"),"id");
+        http("POST","/api/sessions/"+sid+"/members",R"({"name":"bad name","profile":"member-chat"})",code);
+        CHECK(code==400);
+        http("POST","/api/sessions/"+sid+"/members",R"({"name":"reviewer","profile":"member-chat"})",code);
+        CHECK(code==409);
+        http("POST","/api/sessions/"+sid+"/members",R"({"name":"Other","profile":"no-such"})",code);
+        CHECK(code==400);
+        http("POST","/api/sessions/"+sid+"/members",R"({"name":"deskcode","profile":"member-chat"})",code);
+        CHECK(code==400);
+        http("POST","/api/sessions/"+sid+"/members",R"({"name":"Other","profile":"member-chat","permission":"admin"})",code);
+        CHECK(code==400);
+        auto bodies_for=[&](const std::string &model,const std::string &needle){
+            std::vector<std::string> found;
+            std::lock_guard lock(bodies_mutex);
+            for(const auto &b:bodies)
+                if(b.find("\"model\":\""+model+"\"")!=std::string::npos&&b.find(needle)!=std::string::npos)found.push_back(b);
+            return found;
+        };
+        auto member_said=[&](size_t from,const std::string &id){
+            std::lock_guard lock(events.mutex);
+            std::string text;
+            for(size_t i=from;i<events.events.size();i++){
+                if(!is_update(events.events[i],"agent_message_chunk"))continue;
+                J *update=get(events.events[i].data.get(),"update");
+                if(id==sget(get(update,"_meta"),"author"))text+=sget(get(update,"content"),"text");
+            }
+            return text;
+        };
+        // The member that joined the discussion speaks after DeskCode; the other stays quiet.
+        mark=events.size();
+        wait_done(prompt(R"({"prompt":"MEMBERS_ONE"})"));
+        CHECK(member_said(mark,reviewer_id)=="REVIEWER_SAYS");
+        CHECK(member_said(mark,tester_id).empty());
+        CHECK(events.wait([&](const SseEvent &e){return e.name=="member_turn"&&reviewer_id==sget(e.data.get(),"member_id")&&!strcmp(sget(e.data.get(),"status"),"done");},5,mark)>=0);
+        {
+            const auto seen=bodies_for("member-model","MEMBERS_ONE");
+            CHECK(seen.size()==1);
+            if(!seen.empty()){
+                JsonPtr request(json_tokener_parse(seen[0].c_str()));
+                // It reads the conversation with every author named, and gets read-only tools only.
+                const std::string all=json_object_to_json_string_ext(get(request.get(),"messages"),JSON_C_TO_STRING_PLAIN);
+                CHECK((all.find("[User] MEMBERS_ONE")!=std::string::npos||all.find("[用户] MEMBERS_ONE")!=std::string::npos)
+                      &&all.find("[DeskCode]")!=std::string::npos&&all.find("Checks the code")!=std::string::npos);
+                // The instructions arrive as the system prompt, never summarized away.
+                CHECK(!strcmp(sget(at(get(request.get(),"messages"),0),"role"),"system")&&all.find("Carry forward")==std::string::npos);
+                J *tools=get(request.get(),"tools");
+                CHECK(alen(tools)>=3);
+                for(size_t i=0;i<alen(tools);i++){
+                    const std::string name=sget(get(at(tools,i),"function"),"name");
+                    CHECK(name=="list_files"||name=="search_text"||name=="read_file"||name=="code_outline"||name=="lsp");
+                }
+            }
+        }
+        CHECK(bodies_for("member-chat","MEMBERS_ONE").empty());
+        // DeskCode sees what the member said.
+        wait_done(prompt(R"({"prompt":"MEMBERS_TWO"})"));
+        {
+            const auto main=bodies_for("model-b","MEMBERS_TWO");
+            CHECK(!main.empty()&&main.front().find("REVIEWER_SAYS")!=std::string::npos);
+            if(!main.empty()){
+                // The note and the next request reach the model as one user message.
+                JsonPtr request(json_tokener_parse(main.front().c_str()));
+                J *messages=get(request.get(),"messages");
+                const size_t n=alen(messages);
+                CHECK(n>=2&&!strcmp(sget(at(messages,n-1),"role"),"user")&&!strcmp(sget(at(messages,n-2),"role"),"assistant"));
+                const std::string last=json_object_to_json_string_ext(at(messages,n-1),JSON_C_TO_STRING_PLAIN);
+                CHECK(last.find("REVIEWER_SAYS")!=std::string::npos&&last.find("MEMBERS_TWO")!=std::string::npos&&last.find("_member")==std::string::npos);
+            }
+        }
+        // Naming a member asks only it; a reply naming another brings that one in once.
+        mark=events.size();
+        wait_done(prompt(R"({"prompt":"@Tester ASK_TESTER please"})"));
+        CHECK(bodies_for("model-b","ASK_TESTER").empty());
+        {
+            const auto asked=bodies_for("member-chat","ASK_TESTER");
+            CHECK(asked.size()==1&&asked.front().find("\"tools\"")==std::string::npos);
+        }
+        CHECK(member_said(mark,tester_id)=="TESTER_SAYS @Reviewer");
+        CHECK(member_said(mark,reviewer_id)=="REVIEWER_SAYS");
+        CHECK(!bodies_for("member-model","Tester named you").empty()||!bodies_for("member-model","Tester 在发言中点名了你").empty());
+        // A read-only member cannot write.
+        mark=events.size();
+        wait_done(prompt(R"({"prompt":"@Reviewer WRITE_ATTEMPT now"})"));
+        CHECK(member_said(mark,reviewer_id)=="REVIEWER_BLOCKED");
+        CHECK(access((std::string(a.root)+"/member.txt").c_str(),F_OK)!=0);
+        auto authored_tool=[&](const std::string &id){
+            return [id](const SseEvent &e){return is_update(e,"tool_call")&&id==sget(get(get(e.data.get(),"update"),"_meta"),"author");};
+        };
+        CHECK(events.wait(authored_tool(reviewer_id),5,mark)>=0);
+        // Without the switch a member stays quiet unless named, even when it
+        // is turned off while DeskCode is still working.
+        mark=events.size();
+        const std::string quiet=prompt(R"({"prompt":"SLOW_FLOW MEMBERS_QUIET"})");
+        CHECK(events.wait([](const SseEvent &e){return is_update(e,"tool_call")&&!strcmp(sget(get(e.data.get(),"update"),"kind"),"execute");},20,mark)>=0);
+        http("PATCH","/api/sessions/"+sid+"/members/"+reviewer_id,R"({"join":false})",code);
+        CHECK(code==200);
+        wait_done(quiet);
+        CHECK(bodies_for("member-model","MEMBERS_QUIET").empty());
+        // Members stay with the saved conversation, their words in its record.
+        {
+            JsonPtr record(history_read(a,cid));
+            CHECK(alen(get(record.get(),"members"))==2);
+            const std::string transcript=json_object_to_json_string_ext(get(record.get(),"transcript"),JSON_C_TO_STRING_PLAIN);
+            CHECK(transcript.find("\"_member\":\""+reviewer_id+"\"")!=std::string::npos);
+            JsonPtr snap=json_of(http("GET","/api/sessions/"+sid,"",code));
+            bool attributed=false;
+            for(size_t i=0;i<alen(get(snap.get(),"transcript"));i++){
+                J *entry=at(get(snap.get(),"transcript"),i);
+                if(reviewer_id==sget(entry,"author")&&!strcmp(sget(entry,"text"),"REVIEWER_SAYS"))attributed=true;
+            }
+            CHECK(attributed);
+            J *members=get(snap.get(),"members");
+            CHECK(alen(members)==2&&!bget(at(members,0),"join")&&json_object_get_int64(get(get(at(members,0),"usage"),"total"))>0);
+            CHECK(std::string(json_object_to_json_string(snap.get())).find("member-key")==std::string::npos);
+        }
+        // Skipping takes a member out of the queue, or stops the one speaking.
+        auto speaking=[&](const std::string &id){
+            return [id](const SseEvent &e){return e.name=="session_meta"&&id==sget(get(e.data.get(),"round"),"speaker");};
+        };
+        mark=events.size();
+        const std::string slow=prompt(R"({"prompt":"@Reviewer @Tester SLOW_MEMBER"})");
+        CHECK(events.wait(speaking(reviewer_id),10,mark)>=0);
+        http("POST","/api/sessions/"+sid+"/members/"+tester_id+"/skip","{}",code);
+        CHECK(code==200);
+        http("POST","/api/sessions/"+sid+"/members/"+reviewer_id+"/skip","{}",code);
+        CHECK(code==200);
+        wait_done(slow);
+        CHECK(events.wait([&](const SseEvent &e){return e.name=="member_turn"&&reviewer_id==sget(e.data.get(),"member_id")&&!strcmp(sget(e.data.get(),"status"),"skipped");},5,mark)>=0);
+        CHECK(member_said(mark,reviewer_id).empty()&&bodies_for("member-chat","SLOW_MEMBER").empty());
+        http("POST","/api/sessions/"+sid+"/members/"+tester_id+"/skip","{}",code);
+        CHECK(code==409);
+        // Stopping while a member speaks ends the turn as stopped.
+        mark=events.size();
+        const std::string stopped=prompt(R"({"prompt":"@Reviewer SLOW_MEMBER again"})");
+        CHECK(events.wait(speaking(reviewer_id),10,mark)>=0);
+        http("POST","/api/sessions/"+sid+"/cancel","{}",code);
+        CHECK(code==200);
+        wait_done(stopped,"cancelled");
+        // A member that may change code edits the workspace within the turn,
+        // so the turn's changes list its edit and rewinding undoes it.
+        JsonPtr builder=json_of(http("POST","/api/sessions/"+sid+"/members",R"({"name":"Builder","profile":"member-read","permission":"write","join":false})",code));
+        CHECK(code==201);
+        const std::string builder_id=sget(get(builder.get(),"member"),"id");
+        const std::string built_path=std::string(a.root)+"/member-built.txt";
+        mark=events.size();
+        const std::string built=prompt(R"({"prompt":"@Builder BUILD_IT"})");
+        wait_done(built);
+        CHECK(member_said(mark,builder_id)=="BUILT"&&access(built_path.c_str(),F_OK)==0);
+        CHECK(events.wait(authored_tool(builder_id),5,mark)>=0);
+        {
+            JsonPtr changes=json_of(http("GET","/api/sessions/"+sid+"/changes","",code));
+            bool listed=false;
+            for(size_t i=0;i<alen(get(changes.get(),"files"));i++)
+                if(!strcmp(sget(at(get(changes.get(),"files"),i),"path"),"member-built.txt"))listed=true;
+            CHECK(code==200&&listed);
+        }
+        http("POST","/api/sessions/"+sid+"/rewind",R"({"turn_id":")"+built+R"(","files":true})",code);
+        CHECK(code==200&&access(built_path.c_str(),F_OK)!=0);
+        // Its edits wait for approval like DeskCode's, and the request names it.
+        http("POST","/api/sessions/"+sid+"/mode",R"({"mode":"ask"})",code);
+        CHECK(code==200);
+        mark=events.size();
+        const std::string approved=prompt(R"({"prompt":"@Builder BUILD_IT"})");
+        const int asked_at=events.wait([](const SseEvent &e){return e.name=="permission_request";},20,mark);
+        CHECK(asked_at>=0);
+        std::string rid;
+        {
+            std::lock_guard lock(events.mutex);
+            J *request=events.events[static_cast<size_t>(asked_at)].data.get();
+            CHECK(builder_id==sget(request,"author")&&!strcmp(sget(request,"author_name"),"Builder"));
+            rid=sget(request,"request_id");
+        }
+        http("POST","/api/sessions/"+sid+"/approve",R"({"request_id":")"+rid+R"(","option":"allow"})",code);
+        CHECK(code==200);
+        wait_done(approved);
+        CHECK(access(built_path.c_str(),F_OK)==0);
+        http("POST","/api/sessions/"+sid+"/mode",R"({"mode":"full"})",code);
+        CHECK(code==200);
+        http("DELETE","/api/sessions/"+sid+"/members/"+tester_id,"",code);
+        CHECK(code==200);
+        http("DELETE","/api/sessions/"+sid+"/members/"+tester_id,"",code);
+        CHECK(code==404);
+    }
+    events.finish();
+    kill(spid,SIGTERM);{int st=0;waitpid(spid,&st,0);}
+    // The lock went away with the daemon.
+    CHECK(conversation_user(a,cid).empty());
+
+    // 11. A new daemon continues the saved conversation.
+    spid=start_serve("two",port);
+    base="http://127.0.0.1:"+std::to_string(port);
+    JsonPtr resumed=json_of(http("POST","/api/sessions",R"({"resume":")"+cid+R"("})",code));
+    CHECK(code==201);
+    J *again=get(resumed.get(),"session");
+    const std::string rsid=sget(again,"id");
+    CHECK(cid==sget(again,"conversation_id")&&bget(again,"saved")&&!strcmp(sget(again,"title"),"Renamed v2")&&!strcmp(sget(again,"mode"),"full"));
+    {
+        std::string all=json_object_to_json_string(get(again,"transcript"));
+        CHECK(all.find("after rewind")!=std::string::npos&&all.find("EDIT_FLOW")==std::string::npos);
+        CHECK(all.find("REVIEWER_SAYS")!=std::string::npos&&all.find("Reviewer")!=std::string::npos);
+        J *kept=get(again,"members");
+        CHECK(alen(kept)==2&&!strcmp(sget(at(kept,0),"name"),"Reviewer")&&!bget(at(kept,0),"join")
+              &&!strcmp(sget(at(kept,1),"name"),"Builder")&&!strcmp(sget(at(kept,1),"permission"),"write"));
+    }
+    CHECK(conversation_user(a,cid)=="serve");
+    {
+        ConversationLock other;
+        CHECK(!other.acquire(a,cid,"terminal",0,0.2));
+        CHECK(*conversation_busy_text("serve"));
+    }
+    {
+        JsonPtr twice=json_of(http("POST","/api/sessions",R"({"resume":")"+cid+R"("})",code));
+        CHECK(code==409&&rsid==sget(twice.get(),"session_id"));
+        http("POST","/api/sessions",R"({"resume":"0123456789abcdef0123456789abcdef"})",code);
+        CHECK(code==404);
+    }
+    {
+        SseCollector resumed_events;
+        resumed_events.start(base+"/api/sessions/"+rsid+"/events",token);
+        CHECK(resumed_events.wait([](const SseEvent &e){return e.name=="snapshot";})>=0);
+        JsonPtr accepted=json_of(http("POST","/api/sessions/"+rsid+"/prompt",R"({"prompt":"RESUMED_FLOW"})",code));
+        const std::string turn=sget(accepted.get(),"turn_id");
+        CHECK(resumed_events.wait([&](const SseEvent &e){return e.name=="turn_done"&&turn==sget(e.data.get(),"turn_id");},30)>=0);
+        resumed_events.finish();
+        std::lock_guard lock(bodies_mutex);
+        const std::string &last=bodies.back();
+        CHECK(last.find("RESUMED_FLOW")!=std::string::npos&&last.find("SUMMARY_OF_WORK")!=std::string::npos);
+    }
+    // 12. Closing with forget deletes the saved conversation.
+    {
+        JsonPtr closed=json_of(http("DELETE","/api/sessions/"+rsid+"?forget=1","",code));
+        CHECK(code==200&&bget(closed.get(),"forgotten"));
+        JsonPtr meta(history_meta(a,cid));
+        CHECK(meta&&bget(meta.get(),"deleted"));
+        JsonPtr list(history_list(a));
+        CHECK(alen(list.get())==0);
+        CHECK(conversation_user(a,cid).empty());
+        http("GET","/api/sessions/"+rsid,"",code);
+        CHECK(code==404);
+    }
+    // 13. "/name args" runs a custom command of the workspace, as in the terminal.
+    {
+        const std::string dir=std::string(a.root)+"/.deskcode/commands";
+        CHECK(!mkdirs(dir.c_str(),0700));
+        const std::string body="---\ndescription: Shout\n---\nSLASH_EXPANDED $ARGUMENTS\n";
+        CHECK(!atomic_file((dir+"/shout.md").c_str(),body.data(),body.size(),0600));
+        JsonPtr made=json_of(http("POST","/api/sessions",R"({"profile":"serve-v2","mode":"ask"})",code));
+        CHECK(code==201);
+        const std::string slash_sid=sget(get(made.get(),"session"),"id");
+        SseCollector slash_events;
+        slash_events.start(base+"/api/sessions/"+slash_sid+"/events",token);
+        CHECK(slash_events.wait([](const SseEvent &e){return e.name=="snapshot";})>=0);
+        JsonPtr accepted=json_of(http("POST","/api/sessions/"+slash_sid+"/prompt",R"({"prompt":"/shout loudly"})",code));
+        const std::string turn=sget(accepted.get(),"turn_id");
+        CHECK(slash_events.wait([&](const SseEvent &e){return e.name=="turn_done"&&turn==sget(e.data.get(),"turn_id");},30)>=0);
+        slash_events.finish();
+        CHECK(model_saw("SLASH_EXPANDED loudly"));
+        http("DELETE","/api/sessions/"+slash_sid+"?forget=1","",code);
+        CHECK(code==200);
+    }
+    // Every tool_call names its tool for clients that label calls themselves.
+    CHECK(events.wait([](const SseEvent &e){
+        return e.name=="update"&&!strcmp(sget(get(e.data.get(),"update"),"sessionUpdate"),"tool_call")&&*sget(get(get(e.data.get(),"update"),"_meta"),"tool");
+    },1)>=0);
+    kill(spid,SIGTERM);{int st=0;waitpid(spid,&st,0);}
+    // 14. --no-session starts without a session, and DESK_SERVE_WATCH_PARENT
+    // stops serve when the process that started it goes away.
+    {
+        const std::string port_file=std::string(a.root)+"/serve-watch.port";
+        int up[2],go[2];
+        CHECK(!pipe(up)&&!pipe(go));
+        pid_t middle=fork();CHECK(middle>=0);
+        if(!middle){
+            close(up[0]);close(go[1]);
+            pid_t inner=fork();
+            if(!inner){
+                close(up[1]);close(go[0]);
+                int devnull=open("/dev/null",O_WRONLY);
+                if(devnull>=0){dup2(devnull,2);close(devnull);}
+                setenv("DESK_SERVE_TOKEN",token.c_str(),1);
+                setenv("DESK_SERVE_WATCH_PARENT","1",1);
+                execl("./build/desk","desk","--no-sandbox","--lang","en","--workspace",a.root,"serve","--port","0","--no-session","--port-file",port_file.c_str(),static_cast<char *>(nullptr));
+                _exit(127);
+            }
+            (void)!write(up[1],&inner,sizeof inner);
+            char byte=0;
+            (void)!read(go[0],&byte,1);
+            _exit(0);
+        }
+        close(up[1]);close(go[0]);
+        pid_t inner=0;
+        CHECK(read(up[0],&inner,sizeof inner)==static_cast<ssize_t>(sizeof inner));
+        close(up[0]);
+        int watch_port=0;
+        for(int i=0;i<200&&watch_port<=0;i++){
+            char *p=read_bytes(port_file.c_str(),32,nullptr);
+            if(p){watch_port=atoi(p);free(p);}
+            if(watch_port<=0)usleep(25000);
+        }
+        CHECK(watch_port>0);
+        base="http://127.0.0.1:"+std::to_string(watch_port);
+        JsonPtr listed=json_of(http("GET","/api/sessions","",code));
+        CHECK(code==200&&alen(get(listed.get(),"sessions"))==0);
+        (void)!write(go[1],"x",1);
+        close(go[1]);
+        {int st=0;waitpid(middle,&st,0);}
+        // Orphaned serve notices within a second and exits.
+        auto gone=[](pid_t pid){
+            char path[64];snprintf(path,sizeof path,"/proc/%d/stat",static_cast<int>(pid));
+            char *stat=read_bytes(path,512,nullptr);
+            if(!stat)return true;
+            const char *close_paren=strrchr(stat,')');
+            const bool zombie=close_paren&&close_paren[1]==' '&&close_paren[2]=='Z';
+            free(stat);
+            return zombie;
+        };
+        bool exited=false;
+        for(int i=0;i<200&&!(exited=gone(inner));i++)usleep(25000);
+        CHECK(exited);
+        if(!exited)kill(inner,SIGKILL);
+    }
+    // A token from the environment never reaches the log.
+    for(const char *tag:{"one","two"}){
+        char *log=read_bytes((std::string(a.root)+"/serve-"+tag+".log").c_str(),65536,nullptr);
+        CHECK(log&&strstr(log,"listening on")&&!strstr(log,token.c_str())&&strstr(log,"DESK_SERVE_TOKEN"));
+        free(log);
+    }
+    stop_lm=true;if(lm_thr.joinable())lm_thr.join();close(lm);
+    app_cleanup(&a);
+}
 static void test_add_model_ui_and_bracketed_paste(){
     CHECK(clean_secret_input("\033[200~  sk-secret-abc \033[201~\r\n")=="sk-secret-abc");
     App a=fresh();
-    std::string models_json="{\"data\":[{\"id\":\"alpha-model\"}";
+    std::string models_json="{\"data\":[{\"id\":\"alpha-model\",\"context_length\":1048576}";
     for(int i=2;i<=25;i++)models_json+=",{\"id\":\"model-"+std::to_string(i)+"\"}";
     models_json+="]}";
     const char *responses[]={models_json.c_str()};
@@ -5112,7 +6876,12 @@ static void test_add_model_ui_and_bracketed_paste(){
     CHECK(terminal_until(master,output,"1. alpha-model"));
     output.clear();type_terminal(master,output,"1\r");
     CHECK(terminal_until(master,output,"Confirm model configuration"));
+    CHECK(terminal_until(master,output,"1048576"));
     CHECK(terminal_until(master,output,"Save without testing"));
+    output.clear();type_terminal(master,output,"3\r");
+    CHECK(terminal_until(master,output,"Window in tokens"));
+    output.clear();type_terminal(master,output,"1M\r");
+    CHECK(terminal_until(master,output,"1000000"));
     output.clear();type_terminal(master,output,"2\r");
     CHECK(terminal_until(master,output,"Saved and selected this model."));
     output.clear();type_terminal(master,output,"0\r");
@@ -5123,6 +6892,8 @@ static void test_add_model_ui_and_bracketed_paste(){
     CHECK(profile);
     CHECK(!strcmp(sget(profile,"model"),"alpha-model"));
     CHECK(!strcmp(sget(profile,"api_key"),"sk-pasted-456"));
+    CHECK(iget(profile,"reported_context_window",0)==1048576);
+    CHECK(model_context_window(profile)==1000000);
     app_cleanup(&saved);
     app_cleanup(&a);
 }
@@ -5138,7 +6909,10 @@ int main(int argc,char **argv){
     CHECK(mkdtemp(directory));
     CHECK(realpath(directory,sandbox));
     const bool verbose_test=getenv("DESK_VERBOSE_TEST")!=nullptr;
+    // DESK_TEST_ONLY=name runs only the steps whose call contains name.
+    const char *only=getenv("DESK_TEST_ONLY");
     auto run_step=[&](const char *label,const std::function<void()> &fn){
+        if(only&&*only&&!strstr(label,only))return;
         if(verbose_test){fprintf(stderr,"[test] %s\n",label);fflush(stderr);}
         fn();
     };
@@ -5162,6 +6936,7 @@ int main(int argc,char **argv){
     RUN_STEP(test_exit_during_work());
     RUN_STEP(test_compact_approval());
     RUN_STEP(test_chat_history_scroll());
+    RUN_STEP(test_large_chat_history());
     RUN_STEP(test_prompt_recall_and_context());
     RUN_STEP(test_stream_usage_and_tail_utf8());
     RUN_STEP(test_code_outline_and_project_guide());
@@ -5173,6 +6948,10 @@ int main(int argc,char **argv){
     RUN_STEP(test_v1_17_features());
     RUN_STEP(test_v1_18_features());
     RUN_STEP(test_cpp_optimizations());
+    RUN_STEP(test_session_events());
+    RUN_STEP(test_context_for_model());
+    RUN_STEP(test_member_basics());
+    RUN_STEP(test_serve_v2());
     RUN_STEP(test_plan_rewind_session());
     RUN_STEP(test_chat_actions_layout());
     RUN_STEP(test_menu_navigation_and_resize());
@@ -5218,6 +6997,6 @@ int main(int argc,char **argv){
     std::error_code removed;
     std::filesystem::remove_all(sandbox,removed);
     if(removed)fprintf(stderr,"warning: cannot remove %s: %s\n",sandbox,removed.message().c_str());
-    printf("PASS: %d assertions; file/search/edit/config/process/context/recovery/OpenAI/Anthropic/menu/parallel/resume/approval/locks integration.\n",checks);
+    printf("PASS: %d assertions; file/search/edit/config/process/context/recovery/OpenAI/Anthropic/menu/parallel/resume/approval/locks integration.\n",checks.load());
     return 0;
 }

@@ -45,7 +45,7 @@ void put_usage(J *state,const TokenUsage &turn,const TokenUsage &session){
     put(state,"session_priced",json_object_new_boolean(session.priced));
 }
 
-// Conversation workers retain their context, while explicit model changes reset it.
+// Conversation workers retain their context, across model changes too.
 J *conversation_settings(const App &app,bool reset,J *replace_messages){
     J *settings=obj();
     put(settings,"config",copy(app.config));
@@ -66,7 +66,10 @@ J *conversation_settings(const App &app,bool reset,J *replace_messages){
 }
 void apply_conversation_settings(App &app,J *settings){
     if(!settings)return;
-    bool reset=bget(settings,"reset")||!same_model(app.config,get(settings,"config"));
+    // An explicit reset (/clear, a new chat) starts over; another model takes
+    // the conversation over as it is.
+    const bool reset=bget(settings,"reset");
+    const bool switched=!reset&&!same_model(app.config,get(settings,"config"));
     desktop_clear(&app);
     json_object_put(app.config);app.config=copy(get(settings,"config"));
     app.yes=bget(settings,"yes");app.auto_edit=bget(settings,"auto_edit");
@@ -78,6 +81,7 @@ void apply_conversation_settings(App &app,J *settings){
     app.max_steps=iget(settings,"max_steps",0);
     app.plan_mode=bget(settings,"plan_mode");
     if(reset)reset_session(&app);
+    else if(switched)carry_context(app);
     if(J *replaced=get(settings,"messages");json_object_is_type(replaced,json_type_array)){
         json_object_put(app.messages);
         app.messages=copy(replaced);

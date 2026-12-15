@@ -12,11 +12,65 @@
 #endif
 #include <ctype.h>
 #include <algorithm>
+#include <map>
+#include <set>
 void reset_session(App *a){
     a->session_revision++;
     json_object_put(a->messages);
     a->messages=arr();
+    a->context_percent=-1;
     a->state="等待任务";
+}
+
+// A conversation's context as another model can read it. Everything said and
+// done stays; only what the old model alone can read goes. Anthropic thinking
+// blocks are signed for the model that wrote them, so assistant turns keep
+// their text and tool calls. Tool call ids keep to characters and a length
+// every provider accepts (Kimi's "functions.read:0" is no valid Anthropic id),
+// renamed alike in each call and the results that answer it.
+J *context_for_model(J *messages){
+    J *out=arr();
+    std::set<std::string> taken;
+    std::map<std::string,std::string> turn;
+    auto fresh_id=[&](const std::string &id){
+        std::string clean;
+        for(const char ch:id)clean+=isalnum(static_cast<unsigned char>(ch))||ch=='_'||ch=='-'?ch:'_';
+        if(clean.empty())clean="call";
+        if(clean.size()>40)clean.resize(40);
+        std::string unique=clean;
+        for(int n=2;taken.contains(unique);n++)unique=clean.substr(0,32)+"_"+std::to_string(n);
+        taken.insert(unique);
+        return unique;
+    };
+    for(size_t i=0;i<alen(messages);i++){
+        J *m=copy(at(messages,i));
+        json_object_object_del(m,"_anthropic_content");
+        const char *role=sget(m,"role");
+        if(!strcmp(role,"assistant")){
+            turn.clear();
+            J *calls=get(m,"tool_calls");
+            for(size_t k=0;k<alen(calls);k++){
+                J *call=at(calls,k);
+                const std::string id=sget(call,"id"),renamed=fresh_id(id);
+                turn.emplace(id,renamed);
+                put(call,"id",str(renamed.c_str()));
+            }
+        }else if(!strcmp(role,"tool")){
+            const std::string id=sget(m,"tool_call_id");
+            auto found=turn.find(id);
+            put(m,"tool_call_id",str((found!=turn.end()?found->second:fresh_id(id)).c_str()));
+        }
+        add(out,m);
+    }
+    return out;
+}
+
+void carry_context(App &app){
+    J *next=context_for_model(app.messages);
+    json_object_put(app.messages);
+    app.messages=next;
+    // The share of a different window is unknown until the next request.
+    app.context_percent=-1;
 }
 
 static size_t json_bytes(J *value){
@@ -42,18 +96,84 @@ static constexpr size_t FRESH_RESULTS=3;
 static constexpr size_t FRESH_IMAGES=3;
 static constexpr size_t MIN_CONTEXT_LIMIT=16384;
 
-// DESK_CONTEXT_BYTES raises or lowers the budget for models with a wider or
-// narrower window than the built-in default assumes.
-static size_t context_limit(void){
-    static const size_t limit=[]{
+// Windows of models whose provider lists them without one. Endpoint matches
+// the base URL exactly or as a prefix followed by '/'.
+struct KnownWindow {std::string_view endpoint,model;int tokens;};
+static constexpr KnownWindow KNOWN_WINDOWS[]={
+    {"https://api.deepseek.com","deepseek-flash",1048576},
+    {"https://api.deepseek.com","deepseek-v4-flash",1048576},
+    {"https://api.deepseek.com","deepseek-v4-pro",1048576},
+};
+static constexpr int DEFAULT_CONTEXT_WINDOW=200000;
+
+int model_context_window(J *config){
+    int window=iget(config,"context_window",0);
+    if(window<=0)window=iget(config,"reported_context_window",0);
+    if(window>0)return window;
+    const std::string_view endpoint=sget(config,"base_url"),model=sget(config,"model");
+    for(const auto &known:KNOWN_WINDOWS){
+        const bool same_endpoint=endpoint==known.endpoint
+            ||(endpoint.starts_with(known.endpoint)&&endpoint[known.endpoint.size()]=='/');
+        if(same_endpoint&&model==known.model)return known.tokens;
+    }
+    return DEFAULT_CONTEXT_WINDOW;
+}
+
+// Without a measurement two bytes per token is safe for CJK text, which costs
+// the most tokens per byte. A measured ratio may raise that (English and code
+// run near four) but never lowers it, and a margin covers drift between turns.
+static constexpr double DEFAULT_BYTES_PER_TOKEN=2.0;
+static constexpr double MAX_BYTES_PER_TOKEN=4.0;
+static constexpr double RATIO_MARGIN=0.85;
+// Small requests are dominated by provider-side framing and say little.
+static constexpr std::uint64_t MIN_CALIBRATION_TOKENS=2000;
+
+static std::string context_model_key(J *config){
+    return std::string(sget(config,"base_url"))+'\n'+sget(config,"model");
+}
+
+void observe_prompt_tokens(App &app,size_t request_bytes,std::uint64_t prompt_tokens){
+    if(prompt_tokens<MIN_CALIBRATION_TOKENS||!request_bytes)return;
+    const std::string key=context_model_key(app.config);
+    if(app.context_model!=key){
+        app.context_model=key;
+        app.context_bytes_per_token=0;
+    }
+    const double measured=static_cast<double>(request_bytes)/static_cast<double>(prompt_tokens);
+    // Smooth so one unusual request (a large paste in another script) does
+    // not swing the budget.
+    app.context_bytes_per_token=app.context_bytes_per_token>0
+        ?app.context_bytes_per_token*0.7+measured*0.3:measured;
+}
+
+static double bytes_per_token(const App &app){
+    if(app.context_bytes_per_token<=0||app.context_model!=context_model_key(app.config))return DEFAULT_BYTES_PER_TOKEN;
+    return std::clamp(app.context_bytes_per_token*RATIO_MARGIN,DEFAULT_BYTES_PER_TOKEN,MAX_BYTES_PER_TOKEN);
+}
+
+static size_t context_limit(const App &app);
+size_t request_byte_limit(const App &app){return context_limit(app);}
+
+static size_t context_limit(const App &app){
+    static const size_t override_bytes=[]()->size_t{
         const char *value=env_value("DESK_CONTEXT_BYTES");
-        if(!value||!*value)return static_cast<size_t>(CONTEXT_LIMIT);
+        if(!value||!*value)return 0;
         char *end=nullptr;
         long long parsed=strtoll(value,&end,10);
-        if(end==value||parsed<static_cast<long long>(MIN_CONTEXT_LIMIT))return static_cast<size_t>(CONTEXT_LIMIT);
+        if(*end||parsed<static_cast<long long>(MIN_CONTEXT_LIMIT))return 0;
         return static_cast<size_t>(std::min<long long>(parsed,RESPONSE_LIMIT));
     }();
-    return limit;
+    if(override_bytes)return override_bytes;
+
+    const int window=model_context_window(app.config);
+    // Use a conservative byte estimate for mixed text, code and JSON. Leave
+    // room for the requested output and for tokenizer differences.
+    const size_t tokens=static_cast<size_t>(window);
+    const size_t output=static_cast<size_t>(std::clamp(iget(app.config,"max_tokens",4096),1,65536));
+    const size_t reserve=output+tokens/20;
+    const size_t input=tokens>reserve?tokens-reserve:0;
+    const auto bytes=static_cast<size_t>(static_cast<double>(input)*bytes_per_token(app));
+    return std::clamp(bytes,size_t{1},static_cast<size_t>(RESPONSE_LIMIT));
 }
 
 // Tool results carry their blocks inside a JSON string, so the cost estimate
@@ -85,10 +205,48 @@ static size_t messages_sum_bytes(J *messages){
     return total;
 }
 
+size_t context_request_bytes(J *messages,J *tools){
+    return messages_sum_bytes(messages)+(tools?json_bytes(tools):0);
+}
+
 static std::string excerpt(std::string_view text,size_t limit){
     if(text.size()<=limit)return std::string(text);
     while(limit>0&&(static_cast<unsigned char>(text[limit])&0xc0)==0x80)--limit;
     return std::string(text.substr(0,limit))+"…";
+}
+
+// Limit documentation carried with large tool catalogs without changing the
+// argument schema used by the model or the tool dispatcher.
+static void compact_tool_descriptions(J *schema,size_t description_limit){
+    if(!json_object_is_type(schema,json_type_object))return;
+    const std::string_view text=sget(schema,"description");
+    if(text.size()>description_limit)put(schema,"description",str(excerpt(text,description_limit).c_str()));
+    for(const char *key:{"properties","patternProperties","$defs","definitions","dependentSchemas"}){
+        J *children=get(schema,key);
+        if(!json_object_is_type(children,json_type_object))continue;
+        json_object_object_foreach(children,name,child){
+            (void)name;
+            compact_tool_descriptions(child,description_limit);
+        }
+    }
+    for(const char *key:{"items","prefixItems","anyOf","allOf","oneOf","not","if","then","else",
+                        "additionalProperties","propertyNames","contains","unevaluatedProperties","unevaluatedItems"}){
+        J *child=get(schema,key);
+        if(json_object_is_type(child,json_type_array)){
+            for(size_t i=0;i<alen(child);++i)compact_tool_descriptions(at(child,i),description_limit);
+        }else compact_tool_descriptions(child,description_limit);
+    }
+}
+
+static void fit_tool_descriptions(const App &app,J *tools){
+    const size_t target=std::min<size_t>(TOOL_SCHEMA_BUDGET,context_limit(app)/2);
+    if(json_bytes(tools)<=target)return;
+    for(size_t i=0;i<alen(tools);++i){
+        J *function=get(at(tools,i),"function");
+        const std::string_view description=sget(function,"description");
+        if(description.size()>1200)put(function,"description",str(excerpt(description,1200).c_str()));
+        compact_tool_descriptions(get(function,"parameters"),320);
+    }
 }
 
 // Text from tools or the model printed to the terminal: cut on a character
@@ -180,13 +338,15 @@ static std::string recap(J *messages,size_t begin,size_t end){
     return notes;
 }
 
-static void append_recap(J *messages,const std::string &notes){
+static void append_recap(J *messages,const std::string &notes,bool model_summary=false){
     if(notes.empty())return;
     J *request=obj(),*summary=obj();
     put(request,"role",str("user"));
     put(request,"content",str("Carry forward a summary of the preceding context."));
     put(summary,"role",str("assistant"));
-    const std::string content="Automatic context summary. The following are excerpts of prior requests and tool observations. Verify state before repeating any operation.\n"+notes;
+    const std::string content=(model_summary
+        ?"Context summary:\n"
+        :"Automatic context summary. The following are excerpts of prior requests and tool observations. Verify state before repeating any operation.\n")+notes;
     put(summary,"content",str(content.c_str()));
     add(messages,request);
     add(messages,summary);
@@ -206,7 +366,7 @@ static J *with_recap(App *a,J *body,size_t first,size_t tools_bytes,size_t &body
     JsonPtr recap_only(arr());
     append_recap(recap_only.get(),notes);
     const size_t recap_bytes=messages_sum_bytes(recap_only.get());
-    if(tools_bytes+body_bytes+recap_bytes>context_limit())return original.release();
+    if(tools_bytes+body_bytes+recap_bytes>context_limit(*a))return original.release();
     body_bytes+=recap_bytes;
     append_messages(recap_only.get(),original.get());
     return recap_only.release();
@@ -265,7 +425,7 @@ static bool strip_stale_images(J *messages){
 
 static J *compact_context(App *a,size_t tools_bytes,size_t first,size_t &out_body_bytes){
     const size_t end=alen(a->messages);
-    const size_t limit=context_limit();
+    const size_t limit=context_limit(*a);
     // The newest results keep their detail for as long as the budget allows.
     std::vector<char> fresh(end-first,0);
     for(size_t i=end,kept=0;i>first&&kept<FRESH_RESULTS;--i){
@@ -317,7 +477,7 @@ static J *compact_context(App *a,size_t tools_bytes,size_t first,size_t &out_bod
 }
 
 J *context(App *a,J *tools,bool *compacted,size_t *used_bytes){
-    const size_t tools_bytes=json_bytes(tools),limit=context_limit();
+    const size_t tools_bytes=json_bytes(tools),limit=context_limit(*a);
     auto attach_guide=[&](J *selected,size_t body_bytes)->J*{
         if(!selected){if(used_bytes)*used_bytes=0;return nullptr;}
         if(!a->subagent){
@@ -357,7 +517,13 @@ J *context(App *a,J *tools,bool *compacted,size_t *used_bytes){
         J *selected=compact_context(a,tools_bytes,first,compact_body);
         if(selected){
             if(compacted)*compacted=true;
-        }else seterr(a,tr("本轮超过上下文预算，请拆分任务或选择新建对话。"));
+        }else if(tools_bytes*2>=limit){
+            // The tool definitions alone fill half the window, so a shorter
+            // request would not help: the model is too small for agent work.
+            char message[sizeof a->error];
+            snprintf(message,sizeof message,tr("当前模型的上下文窗口只有 %d 词元，放不下工具定义和本轮输入。请换用上下文更大的模型，或在模型设置中调大上下文窗口。"),model_context_window(a->config));
+            seterr(a,message);
+        }else seterr(a,tr("压缩历史后，本轮输入与工具定义仍超出上下文预算。请缩短当前输入或减少附件。"));
         return attach_guide(selected,compact_body);
     }
 
@@ -389,11 +555,54 @@ J *context(App *a,J *tools,bool *compacted,size_t *used_bytes){
     size_t body_bytes=total-tools_bytes;
     if(strip_stale_images(history.get()))body_bytes=messages_sum_bytes(history.get());
     J *wrapped=with_recap(a,history.release(),start,tools_bytes,body_bytes);
+    if(compacted&&start>0)*compacted=true;
     return attach_guide(wrapped,body_bytes);
 }
+
+enum class ModelPhase { Thinking, Compacting };
+
+class ThinkingProgress {
+    App &app;
+public:
+    explicit ThinkingProgress(App &value,ModelPhase phase=ModelPhase::Thinking):app(value){
+        app.thinking=true;
+        app.thinking_started=monotime();
+        task_event(app,phase==ModelPhase::Compacting?'s':'t');
+    }
+    ~ThinkingProgress(){app.thinking=false;task_event(app,'e');progress_clear(&app);}
+};
+
+// The current request stays in its original form and the transcript has
+// already received it. Only replace the history sent to the model.
+static bool auto_summarize_history(App *app,J *tools,size_t &current){
+    if(app->subagent||current<2)return false;
+    const size_t tools_bytes=json_bytes(tools);
+    const size_t limit=context_limit(*app);
+    if(tools_bytes+messages_sum_bytes(app->messages)<limit*9/10)return false;
+    J *request=at(app->messages,current);
+    if(tools_bytes+message_bytes(request)>=limit)return false;
+    ThinkingProgress activity(*app,ModelPhase::Compacting);
+    progress(app,tr("正在压缩上下文…"));
+    std::string notes;
+    const bool model_summary=summarize_context(*app,app->messages,current,notes);
+    if(app_cancelled(app))return false;
+    app->error[0]=0;
+    if(!model_summary)notes=recap(app->messages,0,current);
+    JsonPtr compacted(arr());
+    append_recap(compacted.get(),notes,model_summary);
+    if(!alen(compacted.get()))return false;
+    if(tools_bytes+messages_sum_bytes(compacted.get())+message_bytes(request)>limit)return false;
+    current=alen(compacted.get());
+    add(compacted.get(),copy(request));
+    json_object_put(app->messages);
+    app->messages=compacted.release();
+    history_checkpoint(*app,alen(app->messages));
+    return true;
+}
+
 J *parse_tool_arguments(const char *text){
     size_t length=strlen(text);
-    if(length>CONTEXT_LIMIT||!valid_utf8(std::string_view(text,length)))return nullptr;
+    if(length>TOOL_ARGUMENTS_LIMIT||!valid_utf8(std::string_view(text,length)))return nullptr;
     // json-c 0.18's STRICT string check treats non-ASCII signed chars as
     // controls. Feed it equivalent Unicode escapes while keeping strict JSON.
     std::string portable;
@@ -476,7 +685,7 @@ static const char *domain(const char *name){
 }
 /* A successful unrelated read must not erase a failed command or write. */
 struct FailedOperation {
-    std::string kind,target;
+    std::string kind,target,intended_digest;
     bool mutation;
 };
 struct Observation {
@@ -489,10 +698,16 @@ static bool readonly_probe(const char *name){
         ||!strcmp(name,"code_outline")||!strcmp(name,"delegate_research")||!strcmp(name,"web_fetch")||!strcmp(name,"web_search")
         ||!strcmp(name,"shell_output")||mcp_readonly_tool(name);
 }
-static void recovery(App *a,std::vector<FailedOperation> &unresolved,const char *name,J *args,bool failed){
+static void recovery(App *a,std::vector<FailedOperation> &unresolved,const char *name,J *args,J *result,bool failed){
     const char *kind=domain(name),*target=sget(args,"path");
     char full[PATH_MAX];
-    if(*target&&!resolve_file(a,target,full))target=full;
+    if(!strcmp(name,"run_shell"))target=sget(args,"command");
+    else if(!strcmp(name,"shell_output")&&*sget(result,"command")){
+        kind="run_shell";
+        target=sget(result,"command");
+    }else if(*target&&!resolve_file(a,target,full))target=full;
+    // Starting a background retry is not evidence that the command succeeded.
+    if(!strcmp(kind,"run_shell")&&bget(result,"running"))return;
     auto matches=[&](const FailedOperation &entry){return entry.kind==kind&&entry.target==target;};
     if(!failed){
         std::erase_if(unresolved,[&](const FailedOperation &entry){
@@ -506,13 +721,15 @@ static void recovery(App *a,std::vector<FailedOperation> &unresolved,const char 
         });
         return;
     }
+    const char *digest=!strcmp(kind,"file")&&mutation(name)?sget(result,"intended_sha256"):"";
     for(auto &entry:unresolved){
         if(matches(entry)){
+            if(mutation(name))entry.intended_digest=digest;
             entry.mutation=entry.mutation||mutation(name);
             return;
         }
     }
-    unresolved.push_back({kind,target,mutation(name)});
+    unresolved.push_back({kind,target,digest,mutation(name)});
 }
 static bool repeated(std::vector<Observation> &seen,const char *name,J *args,J *result){
     if((mutation(name)||!strcmp(name,"run_shell"))&&!tool_failed(result)){
@@ -528,16 +745,6 @@ static bool repeated(std::vector<Observation> &seen,const char *name,J *args,J *
     }
     seen.push_back({name,JsonPtr(copy(args)),JsonPtr(copy(result))});
     return false;
-}
-static J *repeated_result(const std::vector<Observation> &seen,const char *name,J *args){
-    for(const auto &entry:seen){
-        if(entry.count>=3&&entry.name==name&&json_object_equal(entry.args.get(),args)){
-            J *result=copy(entry.result.get());
-            put(result,"cached_result",json_object_new_boolean(true));
-            return result;
-        }
-    }
-    return nullptr;
 }
 static void show_call(const char *name,J *args){
     const char *label=!strcmp(name,"read_file")?tr("读取文件"):!strcmp(name,"list_files")?tr("查看目录"):
@@ -658,14 +865,6 @@ struct OperationEcho {
     ~OperationEcho(){if(changed)tcsetattr(STDIN_FILENO,TCSANOW,&saved);}
 };
 #endif
-class ThinkingProgress {
-    App &app;
-public:
-    explicit ThinkingProgress(App &value):app(value){
-        app.thinking=true;app.thinking_started=monotime();task_event(app,'t');
-    }
-    ~ThinkingProgress(){app.thinking=false;task_event(app,'e');progress_clear(&app);}
-};
 int run_task(App *a,const char *task){
 #ifndef _WIN32
     OperationEcho input_echo(*a);
@@ -679,7 +878,9 @@ int run_task(App *a,const char *task){
     if(!a->subagent){
         char tid[33];
         id_string(tid);
-        a->turn_id=tid;
+        a->turn_id=a->next_turn_id.empty()?std::string(tid):a->next_turn_id;
+        a->next_turn_id.clear();
+        a->approval_feedback.clear();
         prune_workspace_cache(*a);
     }
     size_t history_start=alen(a->messages);
@@ -701,10 +902,12 @@ int run_task(App *a,const char *task){
     if(!mcp_prepare(*a)){a->state="失败";return -1;}
     JsonPtr tool_owner(schemas(a));
     J *tools=tool_owner.get();
+    fit_tool_descriptions(*a,tools);
     std::vector<FailedOperation> unresolved;
     std::vector<Observation> seen;
     int rc=-1;
-    bool announced_compaction=false,desktop_unverified=false;
+    bool announced_compaction=auto_summarize_history(a,tools,history_start),desktop_unverified=false;
+    if(announced_compaction&&!a->quiet_human)puts(tr("已压缩上下文，继续当前任务。"));
     std::string_view last_activity;
     const char *reply_marker=a->conversation_id.empty()?"":ui_assistant_marker(ui_color());
     // Chat replies hang under the "● " marker; one-shot output stays flush.
@@ -719,8 +922,9 @@ int run_task(App *a,const char *task){
         if(!history)break;
         {
             // Rounded up so any content shows at least 1%.
-            const size_t limit=context_limit();
-            task_context(*a,static_cast<int>(std::min<size_t>(100,(used*100+limit-1)/limit)));
+            const size_t limit=context_limit(*a);
+            a->context_percent=static_cast<int>(std::min<size_t>(100,(used*100+limit-1)/limit));
+            task_context(*a,a->context_percent);
         }
         if(compacted&&!announced_compaction){
             progress_clear(a);
@@ -767,6 +971,9 @@ int run_task(App *a,const char *task){
             break;
         }
         if(!alen(calls)){
+            std::erase_if(unresolved,[&](const FailedOperation &entry){
+                return file_matches_digest(a,entry.target,entry.intended_digest);
+            });
             if(!unresolved.empty()||desktop_unverified){
                 seterr(a,desktop_unverified?tr("桌面操作尚未重新读取核对，任务未确认完成。"):tr("仍有未恢复的操作失败，任务未确认完成；可继续描述需求或要求诊断。"));
                 json_object_put(reply);
@@ -811,19 +1018,22 @@ int run_task(App *a,const char *task){
             }
             double tool_started=monotime();
             if(a->on_tool_start)a->on_tool_start(sget(call,"id"),name,args);
-            J *result=repeated_result(seen,name,args);
-            const bool cached=result!=nullptr;
-            if(!cached)result=tool_call(a,name,args);
+            J *result=tool_call(a,name,args);
             if(a->on_tool_end)a->on_tool_end(sget(call,"id"),name,args,result);
             a->progress_line=false;
             bool denied=bget(result,"denied");
             bool failed=tool_failed(result);
-            if(cached||repeated(seen,name,args,result)){
+            // A refusal with a reason steers the model instead of ending the
+            // turn; the declined operation is not left to recover.
+            const bool steered=denied&&*sget(result,"user_feedback");
+            if(repeated(seen,name,args,result)){
                 put(result,"recovery_hint",str(tr("相同调用已三次返回相同结果。改用其他工具或参数，或先修复导致失败的条件。")));
             }
-            if(!cached)recovery(a,unresolved,name,args,failed);
+            if(!steered)recovery(a,unresolved,name,args,result,failed);
+            if(failed&&get(result,"exit_code")&&(!strcmp(name,"run_shell")||!strcmp(name,"shell_output")))
+                put(result,"recovery_hint",str(tr("请先排查失败原因，修复后重新运行原命令并核对退出码。")));
             a->error[0]=0;
-            if(!cached&&!failed&&!strncmp(name,"desktop_",8)){
+            if(!failed&&!strncmp(name,"desktop_",8)){
                 if(mutation(name))desktop_unverified=true;
                 else if(!strcmp(name,"desktop_screenshot")||*sget(args,"app"))desktop_unverified=false;
             }
@@ -876,11 +1086,17 @@ int run_task(App *a,const char *task){
                 rc=0;
                 goto done;
             }
-            if(denied||app_cancelled(a)){
+            if((denied&&!steered)||app_cancelled(a)){
                 pending(a,calls,i+1);
                 if(denied)a->state="已取消";
                 seterr(a,denied?tr("操作已取消。"):tr("任务已停止。"));
                 goto done;
+            }
+            if(steered){
+                // The rest of this batch was planned before the user's
+                // reason; let the model look at it first.
+                pending(a,calls,i+1);
+                break;
             }
         }
     }
@@ -916,7 +1132,7 @@ void save_record(App *a){
     char base[PATH_MAX],directory[PATH_MAX],path[PATH_MAX],id[33],leaf[48];
     std::string state_path=state_base();
     if(state_path.size()>=sizeof base)return;
-    strcpy(base,state_path.c_str());
+    snprintf(base,sizeof base,"%s",state_path.c_str());
     if(path_suffix(directory,base,"/desk-agent/sessions"))return;
     id_string(id);
     snprintf(leaf,sizeof leaf,"/%s.json",id);

@@ -3,6 +3,7 @@
 // `desk acp` and drive conversations through it. stdout carries only protocol
 // messages; anything else the agent prints goes to stderr.
 #include "desk.hpp"
+#include "session_events.hpp"
 #include "tasks.hpp"
 #include <atomic>
 #include <condition_variable>
@@ -198,80 +199,6 @@ J *mcp_from_acp(J *servers){
 }
 
 namespace {
-std::string clip(std::string text,size_t limit){
-    for(char &c:text)if(c=='\n'||c=='\r'||c=='\t')c=' ';
-    if(text.size()>limit){
-        size_t cut=limit;
-        while(cut>0&&(static_cast<unsigned char>(text[cut])&0xc0)==0x80)cut--;
-        text.resize(cut);
-        text+="…";
-    }
-    return text;
-}
-std::string absolute(const App &app,const char *path){
-    if(!*path)return {};
-    return path_text(fs_path(app.root)/fs_path(path));
-}
-const char *tool_kind(std::string_view name){
-    if(name=="read_file"||name=="list_files"||name=="code_outline"||name=="lsp"||name=="desktop_snapshot"||name=="desktop_screenshot"||name=="shell_output")return "read";
-    if(name=="search_text"||name=="web_search")return "search";
-    if(name=="edit_file"||name=="multi_edit"||name=="write_file")return "edit";
-    if(name=="run_shell"||name=="shell_kill")return "execute";
-    if(name=="web_fetch")return "fetch";
-    if(name=="delegate_research"||name=="delegate_task"||name=="subagent_output"||name=="todo_write"||name=="submit_plan"||name=="skill")return "think";
-    return "other";
-}
-std::string tool_title(std::string_view name,J *args){
-    const std::string path=sget(args,"path");
-    if(name=="read_file")return "Read "+path;
-    if(name=="list_files")return "List "+path;
-    if(name=="code_outline")return "Outline "+path;
-    if(name=="search_text")return "Search \""+clip(sget(args,"query"),60)+"\" in "+path;
-    if(name=="edit_file"||name=="multi_edit")return "Edit "+path;
-    if(name=="write_file")return "Write "+path;
-    if(name=="run_shell")return clip(sget(args,"command"),120);
-    if(name=="web_fetch")return "Fetch "+clip(sget(args,"url"),100);
-    if(name=="web_search")return "Search the web: "+clip(sget(args,"query"),80);
-    if(name=="delegate_research")return "Research: "+clip(sget(args,"question"),80);
-    if(name=="delegate_task")return "Subagent ("+std::string(*sget(args,"agent")?sget(args,"agent"):"coder")+"): "+clip(sget(args,"prompt"),72);
-    if(name=="subagent_output")return std::string("Await ")+sget(args,"agent_id");
-    if(name=="todo_write")return "Update plan";
-    if(name=="submit_plan")return "Submit plan";
-    if(name=="lsp")return std::string("LSP ")+sget(args,"action")+" "+path;
-    if(name=="skill")return std::string("Use skill ")+sget(args,"name");
-    if(name=="shell_output")return std::string("Check ")+sget(args,"shell_id");
-    if(name=="shell_kill")return std::string("Stop ")+sget(args,"shell_id");
-    if(name.starts_with("desktop_"))return "Desktop: "+std::string(name.substr(8));
-    if(name.starts_with("mcp_"))return "MCP tool";
-    return std::string(name);
-}
-J *plan_entries(J *todos){
-    J *entries=arr();
-    for(size_t i=0;i<alen(todos);i++){
-        J *entry=obj();
-        put(entry,"content",str(sget(at(todos,i),"content")));
-        put(entry,"priority",str("medium"));
-        put(entry,"status",str(sget(at(todos,i),"status")));
-        add(entries,entry);
-    }
-    return entries;
-}
-J *text_content(const std::string &text){
-    J *item=obj(),*inner=obj();
-    put(item,"type",str("content"));
-    put(inner,"type",str("text"));
-    put(inner,"text",json_object_new_string_len(text.data(),static_cast<int>(text.size())));
-    put(item,"content",inner);
-    return item;
-}
-std::string file_text(const std::string &path){
-    size_t length=0;
-    std::unique_ptr<char,decltype(&free)> bytes(read_bytes(path.c_str(),FILE_LIMIT,&length),free);
-    if(!bytes)return {};
-    std::string text(bytes.get(),length);
-    return valid_utf8(text)?text:std::string();
-}
-
 // Ask the client; blocks the worker until the reply or a cancellation.
 int request_permission(Session &session,const std::string &tool_id,const std::string &kind_hint,J *tool_args,const char *title,const char *description,int operation){
     std::string id;
@@ -279,34 +206,24 @@ int request_permission(Session &session,const std::string &tool_id,const std::st
         std::lock_guard lock(state_mutex);
         id="permission-"+std::to_string(++permission_counter);
     }
+    const std::string plain=session_events::strip_ansi(description);
     JsonPtr message(obj());
     put(message.get(),"jsonrpc",str("2.0"));
     put(message.get(),"id",str(id.c_str()));
     put(message.get(),"method",str("session/request_permission"));
-    J *params=obj(),*tool=obj(),*options=arr();
+    J *params=obj(),*tool=obj();
     put(params,"sessionId",str(session.id.c_str()));
     put(tool,"toolCallId",str(tool_id.empty()?"approval":tool_id.c_str()));
-    put(tool,"title",str(clip(std::string(*title?title:"Approval")+": "+description,200).c_str()));
+    put(tool,"title",str(session_events::clip(std::string(*title?title:"Approval")+": "+plain,200).c_str()));
     const char *fallback_kind=operation==static_cast<int>(Operation::FileEdit)?"edit"
         :operation==static_cast<int>(Operation::Shell)?"execute":"other";
     put(tool,"kind",str(kind_hint.empty()?fallback_kind:kind_hint.c_str()));
     put(tool,"status",str("pending"));
     J *raw=tool_args?copy(tool_args):obj();
-    if(!get(raw,"description"))put(raw,"description",str(description));
+    if(!get(raw,"description"))put(raw,"description",str(plain.c_str()));
     put(tool,"rawInput",raw);
     put(params,"toolCall",tool);
-    auto option=[&](const char *option_id,const char *name,const char *kind){
-        J *entry=obj();
-        put(entry,"optionId",str(option_id));
-        put(entry,"name",str(name));
-        put(entry,"kind",str(kind));
-        add(options,entry);
-    };
-    option("allow","Allow","allow_once");
-    if(operation==static_cast<int>(Operation::Shell))option("allow_always","Always allow commands like this in this session","allow_always");
-    else if(operation==static_cast<int>(Operation::FileEdit))option("allow_always","Always allow file edits in this session","allow_always");
-    option("reject","Reject","reject_once");
-    put(params,"options",options);
+    put(params,"options",session_events::permission_options(operation));
     put(message.get(),"params",params);
     send(message.get());
     JsonPtr reply;
@@ -325,10 +242,7 @@ int request_permission(Session &session,const std::string &tool_id,const std::st
         else if(operation==static_cast<int>(Operation::FileEdit)&&session.mode==ASK){
             session.mode=EDIT;
             session.app->auto_edit=true;
-            J *update=obj();
-            put(update,"sessionUpdate",str("current_mode_update"));
-            put(update,"currentModeId",str("edit"));
-            session_update(session.id,update);
+            session_update(session.id,session_events::mode_update("edit"));
         }
         return 1;
     }
@@ -340,79 +254,20 @@ void run_prompt(Session &session,J *request_id,J *prompt){
     const std::string task=compose_prompt(app,prompt);
     if(task.empty()){respond_error(request_id,-32602,"The prompt has no text.");return;}
     apply_mode(app,session.mode);
-    std::string current_tool,current_tool_kind;
-    JsonPtr current_tool_args;
-    std::map<std::string,std::string> before;
+    session_events::ToolTracker tools(app);
     const std::string sid=session.id;
     app.stream_observer=[&](const std::string &part){text_chunk(sid,part);};
+    app.reasoning_observer=[&](const std::string &part){if(!part.empty())session_update(sid,session_events::thought_chunk(part));};
     app.on_assistant_text=[&](const char *text,bool streamed){if(!streamed)text_chunk(sid,text);};
-    app.on_tool_start=[&](const char *id,const char *name,J *args){
-        current_tool=id;
-        current_tool_kind=tool_kind(name);
-        current_tool_args.reset(args?copy(args):nullptr);
-        J *update=obj();
-        put(update,"sessionUpdate",str("tool_call"));
-        put(update,"toolCallId",str(id));
-        put(update,"title",str(tool_title(name,args).c_str()));
-        put(update,"kind",str(tool_kind(name)));
-        put(update,"status",str("in_progress"));
-        put(update,"rawInput",args?copy(args):obj());
-        if(*sget(args,"path")){
-            char resolved[PATH_MAX];
-            const bool valid_path=resolve_file(&app,sget(args,"path"),resolved)==0;
-            const std::string shown_path=valid_path?std::string(resolved):absolute(app,sget(args,"path"));
-            J *locations=arr(),*location=obj();
-            put(location,"path",str(shown_path.c_str()));
-            if(iget(args,"line",0)>0)put(location,"line",json_object_new_int(iget(args,"line",0)));
-            add(locations,location);
-            put(update,"locations",locations);
-            if(valid_path&&!strcmp(tool_kind(name),"edit"))before[id]=file_text(resolved);
-        }
-        session_update(sid,update);
-    };
+    app.on_tool_start=[&](const char *id,const char *name,J *args){session_update(sid,tools.started(id,name,args));};
     app.on_tool_end=[&](const char *id,const char *name,J *args,J *result){
-        const bool failed=tool_failed(result);
-        J *update=obj(),*content=arr();
-        put(update,"sessionUpdate",str("tool_call_update"));
-        put(update,"toolCallId",str(id));
-        put(update,"status",str(failed?"failed":"completed"));
-        const std::string_view tool=name;
-        if(failed)add(content,text_content(*sget(result,"error")?sget(result,"error"):"The operation failed."));
-        else if(!strcmp(tool_kind(name),"edit")){
-            char resolved[PATH_MAX];
-            const std::string path=resolve_file(&app,sget(args,"path"),resolved)==0?std::string(resolved):std::string();
-            J *diff=obj();
-            put(diff,"type",str("diff"));
-            put(diff,"path",str(path.empty()?absolute(app,sget(args,"path")).c_str():path.c_str()));
-            auto old=before.find(id);
-            put(diff,"oldText",old==before.end()||old->second.empty()?nullptr:str(old->second.c_str()));
-            put(diff,"newText",str(path.empty()?"":file_text(path).c_str()));
-            add(content,diff);
-            if(*sget(result,"diagnostics_summary"))add(content,text_content(sget(result,"diagnostics_summary")));
-        }else if(tool=="run_shell"||tool=="shell_output"||tool=="shell_kill"){
-            std::string output=sget(result,"output");
-            if(output.size()>8000)output=output.substr(output.size()-8000);
-            std::string head=bget(result,"running")?"running in background "+std::string(sget(result,"shell_id"))
-                :"exit code "+std::to_string(iget(result,"exit_code",0));
-            add(content,text_content(head+(output.empty()?"":"\n"+output)));
-        }else if(tool=="todo_write"){
-            J *plan=obj();
-            put(plan,"sessionUpdate",str("plan"));
-            put(plan,"entries",plan_entries(app.todos));
-            session_update(sid,plan);
-        }else if(tool=="submit_plan")text_chunk(sid,sget(args,"plan"));
-        before.erase(id);
-        if(alen(content))put(update,"content",content);
-        else json_object_put(content);
-        session_update(sid,update);
-        current_tool.clear();
-        current_tool_kind.clear();
-        current_tool_args.reset();
+        for(auto &update:tools.finished(id,name,args,result))session_update(sid,update.release());
     };
     app.approval_hook=[&](const char *title,const char *description,int operation){
         const int mode=session.mode;
         if(mode==FULL||(mode==EDIT&&operation==static_cast<int>(Operation::FileEdit)))return 1;
-        return request_permission(session,current_tool,current_tool_kind,current_tool_args.get(),title,description,operation);
+        const std::string kind=tools.current_name().empty()?std::string():session_events::tool_kind(tools.current_name());
+        return request_permission(session,tools.current_id(),kind,tools.current_args(),title,description,operation);
     };
     background_requested=false;
     const int rc=run_task(&app,task.c_str());
@@ -421,6 +276,7 @@ void run_prompt(Session &session,J *request_id,J *prompt){
     else if(rc&&!strcmp(app.error,tr("达到步骤上限，任务未确认完成。")))stop="max_turn_requests";
     else if(rc&&app.error[0])text_chunk(sid,std::string("\n\n⚠ ")+app.error);
     app.stream_observer=nullptr;
+    app.reasoning_observer=nullptr;
     app.on_assistant_text=nullptr;
     app.on_tool_start=nullptr;
     app.on_tool_end=nullptr;

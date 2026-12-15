@@ -28,7 +28,7 @@ READ_ONLY_KINDS = frozenset({"read", "search", "think"})
 
 __all__ = [
     "Location", "TextContent", "DiffContent", "PlanEntry", "Mode",
-    "TextChunk", "ToolCall", "ToolCallUpdate", "PlanUpdate", "ModeChange", "UnknownUpdate", "TurnEnd",
+    "TextChunk", "ThoughtChunk", "ToolCall", "ToolCallUpdate", "PlanUpdate", "ModeChange", "UnknownUpdate", "TurnEnd",
     "Event", "TurnResult", "PermissionOption", "PermissionRequest", "PermissionHandler",
     "allow_all", "reject_all", "allow_reads_only", "DeskAgent", "Session",
 ]
@@ -79,6 +79,13 @@ class TextChunk:
 
 
 @dataclass
+class ThoughtChunk:
+    """Reasoning the model streams before or between its answers (``agent_thought_chunk``)."""
+    text: str
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass
 class ToolCall:
     tool_call_id: str
     title: str = ""
@@ -116,6 +123,12 @@ class ToolCallUpdate:
     def diffs(self) -> List[DiffContent]:
         return [c for c in self.content if isinstance(c, DiffContent)]
 
+    @property
+    def meta(self) -> Dict[str, Any]:
+        """DeskCode details in ``_meta``: ``exit_code``, ``duration_ms``, ``added``, ``removed``, ``truncated``."""
+        value = self.raw.get("_meta")
+        return dict(value) if isinstance(value, Mapping) else {}
+
 
 @dataclass
 class PlanUpdate:
@@ -140,7 +153,7 @@ class TurnEnd:
     stop_reason: str
 
 
-Event = Union[TextChunk, ToolCall, ToolCallUpdate, PlanUpdate, ModeChange, UnknownUpdate, TurnEnd]
+Event = Union[TextChunk, ThoughtChunk, ToolCall, ToolCallUpdate, PlanUpdate, ModeChange, UnknownUpdate, TurnEnd]
 
 
 @dataclass
@@ -225,6 +238,10 @@ def parse_update(update: Mapping[str, Any]) -> Event:
         content = update.get("content") or {}
         text = content.get("text", "") if isinstance(content, Mapping) and content.get("type") == "text" else ""
         return TextChunk(str(text), dict(update))
+    if kind == "agent_thought_chunk":
+        content = update.get("content") or {}
+        text = content.get("text", "") if isinstance(content, Mapping) and content.get("type") == "text" else ""
+        return ThoughtChunk(str(text), dict(update))
     if kind == "tool_call":
         return ToolCall.from_json(update)
     if kind == "tool_call_update":

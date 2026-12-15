@@ -1,6 +1,7 @@
 // Subagents (.deskcode/agents/*.md, .claude/agents/*.md, plugins) with optional
 // background parallel execution and isolated git worktrees.
 #include "desk.hpp"
+#include "session_events.hpp"
 #include "tasks.hpp"
 #include <algorithm>
 #include <atomic>
@@ -393,7 +394,18 @@ struct SubagentRunSpec {
     bool sandbox_no_net=false;
     bool use_worktree=false;
     WorktreeHandle wt;
+    // The parent's subagent_observer; may run on the subagent's thread.
+    std::function<void(J *)> observer;
 };
+void report_subagent(const SubagentRunSpec &spec,const char *status,const std::function<void(J *)> &fill={}){
+    if(!spec.observer)return;
+    JsonPtr event(obj());
+    put(event.get(),"agent_id",str(spec.id.c_str()));
+    put(event.get(),"agent",str(spec.agent.name.c_str()));
+    put(event.get(),"status",str(status));
+    if(fill)fill(event.get());
+    spec.observer(event.get());
+}
 
 struct SubagentJob {
     std::string id;
@@ -507,6 +519,11 @@ JsonPtr run_subagent_loop(SubagentRunSpec &spec,std::atomic<bool> &cancel_flag,s
             J *call=at(calls,i),*fn=get(call,"function");
             const char *cname=sget(fn,"name");
             note_path(sget(parsed_args[i].get(),"path"));
+            report_subagent(spec,"running",[&](J *event){
+                put(event,"step",json_object_new_int(step));
+                put(event,"tool",str(cname));
+                put(event,"title",str(session_events::tool_title(cname,parsed_args[i].get()).c_str()));
+            });
             JsonPtr res(tool_call(&sub,cname,parsed_args[i].get()));
             J *tm=obj();
             put(tm,"role",str("tool"));
@@ -539,9 +556,23 @@ JsonPtr run_subagent_loop(SubagentRunSpec &spec,std::atomic<bool> &cancel_flag,s
     WorktreeOutcome wt_out;
     if(spec.use_worktree)wt_out=finalize_worktree(spec.wt,spec.prompt,cancelled||!fail_error.empty());
 
-    if(cancelled)return JsonPtr(err(tr("任务已停止。")));
-    if(!fail_error.empty())return JsonPtr(err(fail_error.c_str()));
+    auto finish=[&](const char *status,const std::string &summary){
+        report_subagent(spec,status,[&](J *event){
+            put(event,"summary",str(session_events::clip(summary,400).c_str()));
+            put(event,"steps",json_object_new_int(steps_used));
+            put(event,"tokens",json_object_new_int64(static_cast<int64_t>(tokens_out)));
+            J *usage=obj();
+            put(usage,"input",json_object_new_int64(static_cast<int64_t>(usage_out.input)));
+            put(usage,"output",json_object_new_int64(static_cast<int64_t>(usage_out.output)));
+            put(usage,"cache_read",json_object_new_int64(static_cast<int64_t>(usage_out.cache_read)));
+            put(event,"usage",usage);
+            if(!wt_out.branch.empty())put(event,"branch",str(wt_out.branch.c_str()));
+        });
+    };
+    if(cancelled){finish("cancelled",tr("任务已停止。"));return JsonPtr(err(tr("任务已停止。")));}
+    if(!fail_error.empty()){finish("failed",fail_error);return JsonPtr(err(fail_error.c_str()));}
     if(reply_text.empty())reply_text=wt_out.branch.empty()?"Completed.":"Completed changes on branch "+wt_out.branch+".";
+    finish("completed",reply_text);
 
     JsonPtr out(obj());
     put(out.get(),"agent_id",str(spec.id.c_str()));
@@ -677,9 +708,7 @@ J *tool_delegate_task(App *app,J *args){
         const Operation op=allows_shell?Operation::Shell:Operation::FileEdit;
         const bool pre_approved=allows_shell?app->yes:(app->yes||app->auto_edit);
         if(!pre_approved&&!approve(app,preview.c_str(),op,tr("启动可写子代理"))){
-            J *r=err(tr("用户拒绝启动可写子代理，不要绕过。"));
-            put(r,"denied",json_object_new_boolean(1));
-            return r;
+            return denied_result(app,tr("用户拒绝启动可写子代理，不要绕过。"));
         }
     }
 
@@ -695,12 +724,19 @@ J *tool_delegate_task(App *app,J *args){
     spec->sandbox=app->sandbox;
     spec->sandbox_no_net=app->sandbox_no_net;
     spec->use_worktree=use_worktree;
+    spec->observer=app->subagent_observer;
 
     if(use_worktree){
         std::string wt_err;
         if(!create_worktree(app->root,chosen.name,spec->id,spec->wt,wt_err))
             return err(wt_err.c_str());
     }
+    report_subagent(*spec,"started",[&](J *event){
+        put(event,"prompt",str(session_events::clip(prompt,400).c_str()));
+        put(event,"background",json_object_new_boolean(background));
+        put(event,"readonly",json_object_new_boolean(chosen.readonly));
+        if(use_worktree)put(event,"branch",str(spec->wt.branch.c_str()));
+    });
 
     if(!background){
         std::atomic<bool> local_cancel{false};
@@ -788,4 +824,7 @@ void subagents_destroy(App *app){
     for(auto &[id,job]:mgr->jobs)if(job->worker.joinable())job->worker.join();
     delete mgr;
     app->subagents_data=nullptr;
+}
+int git_command(const std::string &cwd,const std::vector<std::string> &args,std::string &output){
+    return run_git(cwd,args,output);
 }

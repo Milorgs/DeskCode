@@ -293,7 +293,12 @@ int store_load(App *a){
     };
     for(int i=0;i<4;i++){
         const char *v=env_value(envs[i]);
-        if(v&&*v)put(a->config,fields[i],str(v));
+        if(!v||!*v)continue;
+        if(strcmp(fields[i],"api_key")&&strcmp(v,sget(a->config,fields[i]))){
+            json_object_object_del(a->config,"context_window");
+            json_object_object_del(a->config,"reported_context_window");
+        }
+        put(a->config,fields[i],str(v));
     }
     return 0;
 }
@@ -344,7 +349,7 @@ int save_config(App *a,J *c,bool clear_session){
     a->config=selected;
     a->config_revision++;
     desktop_clear(a);
-    if(clear_session&&changed)reset_session(a);
+    if(clear_session&&changed)carry_context(*a);
     return 0;
 }
 int activate(App *a,const char *name){
@@ -357,4 +362,201 @@ int activate(App *a,const char *name){
     int rc=save_config(a,candidate);
     json_object_put(candidate);
     return rc;
+}
+
+// Ready-made provider entries so a first run needs only an API key. Every
+// preset is a plain OpenAI-compatible or Anthropic endpoint; nothing is added
+// to requests beyond what the user configures. The terminal's model setup and
+// desk serve (DeskCode Desktop) offer the same list.
+const std::vector<ProviderPreset> &provider_presets(){
+    static const std::vector<ProviderPreset> presets={
+        {"OpenAI接口","","openai","https://api.openai.com/v1","",""},
+        {"Anthropic接口","","anthropic","https://api.anthropic.com/v1","",""},
+        {"DeepSeek","deepseek","openai","https://api.deepseek.com/v1","deepseek-chat",""},
+        {"Kimi（月之暗面）","kimi","openai","https://api.moonshot.cn/v1","",""},
+        {"通义千问（阿里云百炼）","qwen","openai","https://dashscope.aliyuncs.com/compatible-mode/v1","qwen-plus",""},
+        {"智谱 GLM","glm","openai","https://open.bigmodel.cn/api/paas/v4","glm-4-plus",""},
+        {"硅基流动 SiliconFlow","siliconflow","openai","https://api.siliconflow.cn/v1","",""},
+        {"OpenRouter","openrouter","openai","https://openrouter.ai/api/v1","",""},
+        {"Ollama 本地模型","ollama","openai","http://127.0.0.1:11434/v1","","ollama"},
+    };
+    return presets;
+}
+
+const char *preset_id(const ProviderPreset &preset){
+    return *preset.slug?preset.slug:preset.protocol;
+}
+
+// Whether two API addresses reach the same server: scheme, host and port.
+bool same_endpoint(const char *left,const char *right){
+    CURLU *a=curl_url(),*b=curl_url();
+    char *h1=NULL,*h2=NULL,*s1=NULL,*s2=NULL,*p1=NULL,*p2=NULL;
+    curl_url_set(a,CURLUPART_URL,left,0);
+    curl_url_set(b,CURLUPART_URL,right,0);
+    curl_url_get(a,CURLUPART_HOST,&h1,0);
+    curl_url_get(b,CURLUPART_HOST,&h2,0);
+    curl_url_get(a,CURLUPART_SCHEME,&s1,0);
+    curl_url_get(b,CURLUPART_SCHEME,&s2,0);
+    curl_url_get(a,CURLUPART_PORT,&p1,CURLU_DEFAULT_PORT);
+    curl_url_get(b,CURLUPART_PORT,&p2,CURLU_DEFAULT_PORT);
+    const bool same=h1&&h2&&s1&&s2&&p1&&p2&&!strcmp(h1,h2)&&!strcmp(s1,s2)&&!strcmp(p1,p2);
+    for(char *part:{h1,h2,s1,s2,p1,p2})curl_free(part);
+    curl_url_cleanup(a);
+    curl_url_cleanup(b);
+    return same;
+}
+
+// The address without credentials, query or fragment, for showing to clients.
+std::string public_base_url(const char *url){
+    CURLU *u=curl_url();
+    std::string out;
+    if(curl_url_set(u,CURLUPART_URL,url,0)==CURLUE_OK){
+        curl_url_set(u,CURLUPART_USER,NULL,0);
+        curl_url_set(u,CURLUPART_PASSWORD,NULL,0);
+        curl_url_set(u,CURLUPART_QUERY,NULL,0);
+        curl_url_set(u,CURLUPART_FRAGMENT,NULL,0);
+        char *text=NULL;
+        if(curl_url_get(u,CURLUPART_URL,&text,0)==CURLUE_OK&&text)out=text;
+        curl_free(text);
+    }
+    curl_url_cleanup(u);
+    return out;
+}
+
+// Model configurations changed by desk serve's clients (DeskCode Desktop).
+// Each change reads settings.json again first, so models added in the
+// terminal meanwhile are kept, and follows the terminal's rules: a key
+// never moves to another server, and a new model forgets the old window.
+J *store_save_profile(App *a,const ProfileEdit &edit,int &status){
+    status=500;
+    if(store_load(a))return nullptr;
+    status=400;
+    J *profiles=get(a->store,"profiles");
+    J *existing=nullptr;
+    if(!edit.original.empty()){
+        existing=get(profiles,edit.original.c_str());
+        if(!existing){
+            status=404;
+            seterr(a,tr("没有这个模型配置。"));
+            return nullptr;
+        }
+    }
+    if(!config_name_valid(edit.name.c_str())){
+        seterr(a,tr("配置名称不能为空，最多 40 字，不含空格或路径符号。"));
+        return nullptr;
+    }
+    if(edit.name!=edit.original&&get(profiles,edit.name.c_str())){
+        status=409;
+        seterr(a,tr("配置名已存在，请选择另一个名称。"));
+        return nullptr;
+    }
+    if(edit.protocol!="openai"&&edit.protocol!="anthropic"){
+        seterr(a,tr("接口类型应为 openai 或 anthropic。"));
+        return nullptr;
+    }
+    const ProviderPreset *preset=nullptr;
+    for(const auto &item:provider_presets())
+        if(!edit.preset.empty()&&edit.preset==preset_id(item))preset=&item;
+    JsonPtr owner(existing?copy(existing):config_default(edit.name.c_str()));
+    J *c=owner.get();
+    const std::string old_protocol=sget(c,"protocol"),old_url=existing?sget(existing,"base_url"):"",old_model=existing?sget(existing,"model"):"";
+    put(c,"profile",str(edit.name.c_str()));
+    put(c,"protocol",str(edit.protocol.c_str()));
+    if(edit.protocol!=old_protocol&&!valid_reasoning_effort(c,get(c,"reasoning_effort")))json_object_object_del(c,"reasoning_effort");
+    const char *fallback=edit.protocol=="anthropic"?"https://api.anthropic.com/v1":"https://api.openai.com/v1";
+    put(c,"base_url",str(edit.base_url.empty()?fallback:edit.base_url.c_str()));
+    if(normalize_base_url(a,c))return nullptr;
+    if(edit.protocol!=old_protocol||old_url!=sget(c,"base_url")||edit.model!=old_model){
+        json_object_object_del(c,"context_window");
+        json_object_object_del(c,"reported_context_window");
+    }
+    // A key never follows a configuration to a different server.
+    const bool moved=existing&&(edit.protocol!=old_protocol||!same_endpoint(old_url.c_str(),sget(c,"base_url")));
+    std::string key=edit.has_key?clean_secret_input(edit.api_key):std::string();
+    if(key.empty()){
+        if(existing&&!moved)key=sget(existing,"api_key");
+        else if(preset&&*preset->key)key=preset->key;
+        else if(existing&&*sget(existing,"api_key")){
+            seterr(a,tr("服务商地址变了，请重新填写 API Key。"));
+            return nullptr;
+        }
+    }
+    put(c,"api_key",str(key.c_str()));
+    put(c,"model",str(edit.model.c_str()));
+    if(edit.reported_context_window>0&&edit.reported_context_window<=INT_MAX)
+        put(c,"reported_context_window",json_object_new_int(static_cast<int>(edit.reported_context_window)));
+    if(edit.has_effort){
+        if(edit.reasoning_effort.empty())json_object_object_del(c,"reasoning_effort");
+        else put(c,"reasoning_effort",str(edit.reasoning_effort.c_str()));
+    }
+    if(edit.context_window==0)json_object_object_del(c,"context_window");
+    else if(edit.context_window>0){
+        if(edit.context_window>INT_MAX){
+            seterr(a,tr("请输入有效的窗口词元数。"));
+            return nullptr;
+        }
+        put(c,"context_window",json_object_new_int(static_cast<int>(edit.context_window)));
+    }
+    if(config_valid(a,c))return nullptr;
+    JsonPtr next(copy(a->store));
+    J *list=get(next.get(),"profiles");
+    std::string active=sget(next.get(),"active_profile");
+    if(!edit.original.empty()&&edit.original!=edit.name){
+        json_object_object_del(list,edit.original.c_str());
+        if(active==edit.original)active=edit.name;
+    }
+    put(list,edit.name.c_str(),copy(c));
+    if(edit.make_active||active.empty()||!get(list,active.c_str()))active=edit.name;
+    put(next.get(),"active_profile",str(active.c_str()));
+    status=500;
+    if(write_store(a,next.get()))return nullptr;
+    json_object_put(a->store);
+    a->store=next.release();
+    status=200;
+    return owner.release();
+}
+
+int store_delete_profile(App *a,const char *name,int &status){
+    status=500;
+    if(store_load(a))return -1;
+    if(!get(get(a->store,"profiles"),name)){
+        status=404;
+        seterr(a,tr("没有这个模型配置。"));
+        return -1;
+    }
+    JsonPtr next(copy(a->store));
+    J *list=get(next.get(),"profiles");
+    json_object_object_del(list,name);
+    if(!strcmp(sget(next.get(),"active_profile"),name)){
+        // The first remaining model becomes the default, if any.
+        std::string first;
+        json_object_object_foreach(list,key,value){
+            (void)value;
+            first=key;
+            break;
+        }
+        put(next.get(),"active_profile",str(first.c_str()));
+    }
+    if(write_store(a,next.get()))return -1;
+    json_object_put(a->store);
+    a->store=next.release();
+    status=200;
+    return 0;
+}
+
+int store_set_active(App *a,const char *name,int &status){
+    status=500;
+    if(store_load(a))return -1;
+    if(!get(get(a->store,"profiles"),name)){
+        status=404;
+        seterr(a,tr("没有这个模型配置。"));
+        return -1;
+    }
+    JsonPtr next(copy(a->store));
+    put(next.get(),"active_profile",str(name));
+    if(write_store(a,next.get()))return -1;
+    json_object_put(a->store);
+    a->store=next.release();
+    status=200;
+    return 0;
 }

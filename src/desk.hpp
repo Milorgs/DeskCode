@@ -32,8 +32,13 @@
 #include <functional>
 #include <optional>
 #include <map>
-#define VERSION "1.18.6"
-#define CONTEXT_LIMIT 128000
+#define VERSION "2.0.0"
+// Tool arguments carry whole files for write_file (FILE_LIMIT), and JSON
+// escaping can double or triple them: quotes, newlines, \uXXXX for non-ASCII.
+#define TOOL_ARGUMENTS_LIMIT (2*1024*1024)
+// Tool catalogs larger than this get their descriptions shortened, so dozens
+// of MCP tools do not cost tens of thousands of tokens on every request.
+#define TOOL_SCHEMA_BUDGET 65536
 // Large enough for real source files (roughly 6000 lines); the model context
 // trims older content separately, so the limit only guards memory per file.
 #define FILE_LIMIT 262144
@@ -93,6 +98,9 @@ struct App {
     // Tokens reported by the provider during the current task, so the live
     // status line and the closing summary can show them.
     std::uint64_t task_tokens=0;
+    // Share of the context budget the latest request used (0..100), -1
+    // before the first request of a context.
+    int context_percent=-1;
     // The same tokens split by kind for this turn and for the whole worker
     // lifetime (one conversation), with the cost when the profile is priced.
     TokenUsage turn_usage{},session_usage{};
@@ -116,6 +124,20 @@ struct App {
     std::function<void(const char *text,bool streamed)> on_assistant_text{};
     // Receives streamed text alongside stream_text, which run_task owns.
     std::function<void(const std::string &)> stream_observer{};
+    // Receives the model's reasoning as it streams in (Anthropic thinking,
+    // reasoning_content of OpenAI-compatible providers).
+    std::function<void(const std::string &)> reasoning_observer{};
+    // Progress of subagents started by delegate_task, one JSON object per
+    // change: agent_id, agent, status (started, running, completed, failed,
+    // cancelled) and details. Background subagents call it from their own
+    // threads.
+    std::function<void(J *event)> subagent_observer{};
+    // Set by an approval_hook that refused with a reason for the model: the
+    // refusal carries it, and the turn goes on so the model can adjust.
+    std::string approval_feedback{};
+    // Turn id chosen by a front end that announced the request before the
+    // turn started; run_task uses it once instead of making one.
+    std::string next_turn_id{};
     size_t streamed_chunks=0;
     bool progress_line=false;
     CurlHandle api_http{};
@@ -138,6 +160,10 @@ struct App {
     bool sandbox=true;
     bool sandbox_no_net=false;
     bool notify=false;
+    // Bytes of request per prompt token the provider actually billed, learned
+    // from usage reports for context_model; 0 until a large enough request.
+    double context_bytes_per_token=0;
+    std::string context_model{};
     bool workspace_hooks_approved=false;
     std::string turn_id{};
     std::vector<std::string> allowed_commands{};
@@ -168,7 +194,13 @@ void progress_clear(App *app);
 void progress_tick(App *app);
 std::string elapsed_label(double seconds);
 std::string token_label(std::uint64_t tokens);
+// format_arg lets the compiler check printf(tr("...%s"),x) arguments against
+// the source string; translations keep the same conversions (tests check).
+#if defined(__GNUC__)
+const char *tr(const char *text) __attribute__((format_arg(1)));
+#else
 const char *tr(const char *text);
+#endif
 const char *language_code();
 bool set_language(const char *code);
 bool language_init(int argc,char **argv);
@@ -244,6 +276,10 @@ void expand_draft_input(std::string &text,ChatDraft &draft);
 bool find_at_mention(std::string_view text,size_t cursor,size_t &at_pos,std::string &query);
 std::vector<std::string> workspace_complete_files(const App &app,std::string_view query,size_t limit=10);
 std::string capture_clipboard_image(App &app);
+// Save image bytes to the workspace image cache; returns the @clipboard:
+// token that attaches it to a request, or empty with app.error set.
+std::string stage_image(App &app,std::string_view bytes);
+std::string base64_decode(std::string_view encoded);
 J *prepare_user_message(App *app,const char *task);
 std::string user_message_text(J *message);
 std::string load_project_guide(const App &app);
@@ -251,6 +287,11 @@ J *tool_code_outline(App *app,J *args);
 J *tool_delegate_research(App *app,J *args);
 void record_file_change(App *app,const char *rel_path,const char *backup_path,bool existed_before,unsigned int mode_before);
 bool undo_last_turn(App &app,std::string &summary);
+// The workspace's checkpoint journal ({turns:[{id,files:[{path,existed,
+// mode,backup}]}]}, backups in .desk-agent/backups), or null.
+J *undo_journal(const char *root);
+// git with an explicit argv in cwd; combined output, at most 256 KB.
+int git_command(const std::string &cwd,const std::vector<std::string> &args,std::string &output);
 void prune_workspace_cache(const App &app);
 bool glob_match(std::string_view pattern,std::string_view text,bool case_insensitive=false);
 struct GitIgnore {
@@ -259,12 +300,19 @@ struct GitIgnore {
     bool ignored(std::string_view rel_path,bool is_dir) const;
 };
 bool safe_readonly_command(std::string_view command);
+// The same check, also refusing git commands whose repository config at or
+// above root would run programs.
+bool safe_readonly_command(std::string_view command,const char *root);
+bool git_config_runs_programs(const char *root);
+std::string required_literal(std::string_view pattern);
 bool command_allowed_in_session(const App &app,std::string_view command);
 void remember_allowed_command(App &app,std::string_view command);
 J *tool_web_fetch(App *app,J *args);
 J *tool_web_search(App *app,J *args);
+bool validate_fetch_url(const char *raw_url,std::string &clean_url,std::string &resolve_entry,std::string &err_out,bool allow_local);
 J *tool_desktop_screenshot(App *app,J *args);
 bool compact_conversation(App &app,std::string &summary);
+bool summarize_context(App &app,J *messages,size_t end,std::string &summary);
 bool sandbox_supported(void);
 bool sandbox_net_supported(void);
 const char *sandbox_backend(void);
@@ -280,13 +328,93 @@ bool approval_required(const App &app,Operation operation=Operation::Other);
 const char *permission_name(const App &app);
 const char *reasoning_name(const char *effort);
 int approve(App *a,const char *description,Operation operation=Operation::Other,const char *title=nullptr);
-J *history_list(const App &app);
+// Saved conversations of a workspace (app.root unless given), newest first.
+J *history_list(const App &app,const char *workspace=nullptr);
+// Metadata of one saved conversation (with "id"), or null.
+J *history_meta(const App &app,const std::string &id);
+// Workspaces that have saved conversations: workspace, conversations,
+// updated, exists; newest first.
+J *history_workspaces(const App &app);
+bool history_valid_id(std::string_view id);
+// Exclusive use of one saved conversation by one process (a desk serve
+// session or a terminal conversation worker), so two front ends never
+// continue and save the same conversation at once.
+class ConversationLock {
+    std::intptr_t handle=-1;
+public:
+    ConversationLock()=default;
+    ~ConversationLock(){release();}
+    ConversationLock(const ConversationLock &)=delete;
+    ConversationLock &operator=(const ConversationLock &)=delete;
+    // owner names the front end ("serve" or "terminal"; null only probes);
+    // controller is the terminal process that started a worker, 0
+    // otherwise. Waits up to wait_seconds for another holder to let go.
+    bool acquire(const App &app,const std::string &id,const char *owner,long long controller=0,double wait_seconds=0);
+    void release();
+    bool held() const {return handle>=0;}
+};
+// Who else is using a conversation: "serve", "terminal", "unknown", or
+// empty when it is free or held by a worker of this process (controller).
+std::string conversation_user(const App &app,const std::string &id,long long controller=0);
+// Message for a conversation that conversation_user reports in use.
+const char *conversation_busy_text(const std::string &user);
+long long current_process_id();
+// A conversation title from a request (automatic: the first sentence, minus
+// "please help me" and the like) or as typed, at most 48 characters.
+std::string conversation_title(std::string_view source,bool automatic);
 J *history_read(const App &app,const std::string &id);
 J *history_context(const App &app,const std::string &id);
 bool history_save(const App &app,const std::string &id,const std::string &title,J *config,bool deleted=false,const char *approval_mode=nullptr);
 void history_checkpoint(App &app,size_t first);
 void id_string(char out[33]);
 double monotime(void);
+// Switching models keeps the conversation: context_for_model is a copy of
+// messages without what only the old model can read (signed thinking) and
+// with tool call ids every provider accepts; carry_context applies it.
+J *context_for_model(J *messages);
+void carry_context(App &app);
+
+// Members: other AIs a conversation invites in (src/members.cpp). Each has
+// its own model configuration and a permission: chat (no tools), read
+// (read-only tools) or write (the main AI's tools, approvals as the session).
+// join is the "join the discussion" switch: speak every round; a member also
+// speaks whenever it is @mentioned.
+struct MemberDef {
+    std::string id,name,persona,profile,permission="read";
+    bool join=true;
+};
+struct Mentions {
+    bool main=false;                  // @DeskCode
+    std::vector<std::string> members; // member ids, in the order first named
+};
+struct MemberTurn {
+    MemberDef member;
+    J *config=nullptr;                // the member's model configuration (borrowed)
+    std::vector<MemberDef> roster;
+    std::string diff,reason;
+};
+struct MemberReply {
+    bool ok=false,cancelled=false;
+    std::string text,tools,error;
+    TokenUsage usage{};
+};
+// How many bytes of messages and tools one request may carry for app's model.
+size_t request_byte_limit(const App &app);
+bool member_name_valid(std::string_view name);
+bool member_permission_valid(std::string_view permission);
+J *member_json(const MemberDef &member);
+bool member_from_json(J *value,MemberDef &out);
+Mentions parse_mentions(std::string_view text,const std::vector<MemberDef> &members);
+// The conversation as members read it, every author named, within budget bytes.
+std::string member_transcript(J *messages,size_t budget);
+// What a member said, from the note that carries it in the main context.
+std::string member_note_text(J *message);
+// A member's reply as the main AI sees it: a user message that names its author.
+J *member_note(const MemberDef &member,const MemberReply &reply);
+// One member's turn: its own App, the session's hooks for streaming, tool
+// cards and approvals, and the session's turn id for its file changes.
+MemberReply run_member_turn(App &session,const MemberTurn &turn,std::atomic<bool> *cancel);
+bool history_save_members(const App &app,const std::string &id,J *members);
 int store_load(App *a);
 bool valid_reasoning_effort(J *config,J *value);
 int normalize_base_url(App *a,J *config);
@@ -296,8 +424,32 @@ int save_config(App *a,J *config,bool clear_session=true);
 bool same_model(J *left,J *right);
 int activate(App *a,const char *name);
 int config_name_valid(const char *name);
+struct ProviderPreset {const char *label,*slug,*protocol,*base_url,*model,*key;};
+const std::vector<ProviderPreset> &provider_presets();
+// The slug, or the protocol for the two generic entries.
+const char *preset_id(const ProviderPreset &preset);
+bool same_endpoint(const char *left,const char *right);
+std::string public_base_url(const char *url);
+// A change to a saved model configuration from a desk serve client. Fields
+// left at their defaults keep what is saved; api_key empty keeps the saved
+// key unless the configuration moves to another server.
+struct ProfileEdit {
+    std::string original,name,preset,protocol,base_url,model,api_key,reasoning_effort;
+    bool has_key=false,has_effort=false,make_active=false;
+    long long context_window=-1,reported_context_window=-1;
+};
+// Returns the saved entry (its key included: never send it to a client), or
+// null with a->error set; status is the HTTP status to answer either way.
+J *store_save_profile(App *a,const ProfileEdit &edit,int &status);
+int store_delete_profile(App *a,const char *name,int &status);
+int store_set_active(App *a,const char *name,int &status);
 int api_check(App *a,J *config);
 J *api_models(App *a,J *config);
+int model_context_window(J *config);
+// Request size as the context budget counts it (images at a flat rate).
+size_t context_request_bytes(J *messages,J *tools);
+// Learn the byte-to-token ratio of the current model from a usage report.
+void observe_prompt_tokens(App &app,size_t request_bytes,std::uint64_t prompt_tokens);
 J *parse_tool_arguments(const char *text);
 J *api_complete(App *a,J *config,J *messages,J *tools);
 // Filled with streamed assistant text as it arrives; empty means wait for the
@@ -308,6 +460,14 @@ J *api_request(App *a,J *config,const char *endpoint,J *payload,void *stream=nul
 J *schemas(App *a);
 J *tool_call(App *a,const char *name,J *arguments);
 J *run_command(App *a,const char *command,int timeout_ms);
+bool file_matches_digest(App *a,const std::string &target,const std::string &digest);
+// True for environment entries that may carry credentials and are withheld
+// from commands, language servers and other child processes.
+bool sensitive_env(std::string_view key,std::string_view value);
+// The result of a tool whose approval was refused, or could not be asked for.
+J *denied_result(App *a,const char *refusal);
+// A JSON number printed the short way (2.9, not 2.8999999999999999).
+J *json_number(double value);
 int resolve_file(App *a,const char *path,char out[PATH_MAX]);
 char *sha256(const void *bytes,size_t len);
 J *desktop_snapshot(App *a,const char *app,const char *filter=nullptr);
@@ -350,6 +510,10 @@ void lsp_destroy(App *a);
 // Skills and plugins (plugins.cpp).
 struct SkillInfo {std::string name,description,directory,scope;};
 std::vector<SkillInfo> list_skills(const App &app);
+// "/skills" text; skills named like a built-in command are flagged, since
+// the built-in always wins when the name is typed.
+std::string skills_listing(const App &app);
+bool reserved_slash_command(std::string_view name);
 J *skill_tool_definition(const App &app);
 J *tool_skill(App *a,J *args);
 bool expand_skill_command(const App &app,std::string_view input,std::string &expanded,std::string &label);

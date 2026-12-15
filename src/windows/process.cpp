@@ -17,7 +17,7 @@ std::vector<wchar_t> command_environment(bool no_net,const std::vector<std::pair
     for(const wchar_t *entry=block;*entry;entry+=wcslen(entry)+1){
         const wchar_t *end=wcschr(entry+(*entry==L'='?1:0),L'=');if(!end)continue;
         std::wstring raw_key(entry,end),key=raw_key;for(auto &c:key)c=static_cast<wchar_t>(towupper(c));
-        if(key.find(L"KEY")!=std::wstring::npos||key.find(L"TOKEN")!=std::wstring::npos||key.find(L"SECRET")!=std::wstring::npos||key.find(L"PASSWORD")!=std::wstring::npos)continue;
+        if(sensitive_env(utf8(raw_key),utf8(std::wstring_view(end+1))))continue;
         if(no_net&&(key==L"HTTP_PROXY"||key==L"HTTPS_PROXY"||key==L"ALL_PROXY"||key==L"NO_PROXY"))continue;
         bool overridden=false;
         if(extra){

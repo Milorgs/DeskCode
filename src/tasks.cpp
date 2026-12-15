@@ -51,7 +51,7 @@ struct Job {
     std::uint64_t dropped=0;
     bool retired=false;
     double retired_at=0;
-    bool thinking=false;
+    bool thinking=false,compacting=false;
     double thinking_started=0;
     double changed_at=0;
     // Wall time of the current turn and tokens the worker has reported for it.
@@ -197,7 +197,7 @@ void Tasks::refresh(){
             }
             used=k+1;
             j.changed_at=monotime();
-            if(event=='t'){j.thinking=true;j.thinking_started=monotime();j.detail.clear();continue;}
+            if(event=='t'||event=='s'){j.thinking=true;j.compacting=event=='s';j.thinking_started=monotime();j.detail.clear();continue;}
             if(event=='e'){j.thinking=false;continue;}
             j.thinking=false;
             j.detail.clear();
@@ -243,6 +243,7 @@ int Tasks::start(App &app,const std::string &task,const std::string &workspace){
     if(make_pipe(events,true)){close(payload[0]);close(payload[1]);seterr(&app,tr("无法创建状态管道。"));return -1;}
     JsonPtr data(obj());
     put(data.get(),"conversation_id",str(app.conversation_id.c_str()));
+    put(data.get(),"controller",json_object_new_int64(static_cast<int64_t>(getpid())));
     put(data.get(),"language",str(language_code()));put(data.get(),"config",copy(app.config));put(data.get(),"root",str(root));put(data.get(),"config_dir",str(app.config_dir));
     put(data.get(),"conversation",json_object_new_boolean(app.conversation_worker));put(data.get(),"task",str(task.c_str()));put(data.get(),"yes",json_object_new_boolean(app.yes));put(data.get(),"auto_edit",json_object_new_boolean(app.auto_edit));
     put(data.get(),"guided_approval",json_object_new_boolean(app.guided_approval));
@@ -293,6 +294,7 @@ J *Tasks::snapshot(){
         put(v,"changed_at",json_object_new_double(j.changed_at));
         bool thinking=j.thinking&&j.active&&!j.cancelled;
         put(v,"thinking",json_object_new_boolean(thinking));
+        put(v,"compacting",json_object_new_boolean(thinking&&j.compacting));
         put(v,"thinking_seconds",json_object_new_double(thinking?monotime()-j.thinking_started:0));
         put(v,"turn_seconds",json_object_new_double(j.active&&j.turn_started>0?monotime()-j.turn_started:0));
         put(v,"tokens",json_object_new_int64(static_cast<int64_t>(j.tokens)));
@@ -374,6 +376,13 @@ int task_worker(std::intptr_t fd){
     auto cleanup=[](App *a){app_cleanup(a);};std::unique_ptr<App,decltype(cleanup)> guard(&app,cleanup);
     std::string task=sget(data.get(),"task");
     app.conversation_id=sget(data.get(),"conversation_id");
+    // The desktop client or another terminal may be continuing this
+    // conversation; a worker that is just retiring gets a moment to let go.
+    ConversationLock conversation_lock;
+    if(!app.conversation_id.empty()&&!conversation_lock.acquire(app,app.conversation_id,"terminal",json_object_get_int64(get(data.get(),"controller")),5)){
+        fprintf(stderr,"%s\n",conversation_busy_text(conversation_user(app,app.conversation_id)));
+        return 1;
+    }
     if(!app.conversation_id.empty())app.messages=history_context(app,app.conversation_id);
     for(;;){
         if(interrupted==SIGTERM)break;

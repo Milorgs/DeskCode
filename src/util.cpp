@@ -65,7 +65,7 @@ char *read_bytes(const char *path,size_t limit,size_t *length){
 int mkdirs(const char *path,unsigned int mode){
     char temp[PATH_MAX];
     if(strlen(path)>=sizeof temp)return -1;
-    strcpy(temp,path);
+    snprintf(temp,sizeof temp,"%s",path);
     for(char *p=temp+1;;p++){
         if(*p=='/'||!*p){
             char c=*p;
@@ -459,18 +459,8 @@ static char *read_input(const char *prompt,const char *fallback,bool secret,cons
         auto clear_hint=[&]{
             if(hint_visible){fputs("\033[K",stdout);fflush(stdout);hint_visible=false;}
         };
-        double slash_started=0;
         while(!session.state.done&&!interrupted){
             if(idle)idle();
-            if(draft&&!session.state.done&&slash_started>0){
-                if(rl_end==1&&rl_line_buffer[0]=='/'){
-                    if(monotime()-slash_started>=0.25){
-                        draft->text.clear();draft->cursor=0;
-                        fputs("\r\033[2K",stdout);
-                        return strdup("/");
-                    }
-                }else slash_started=0;
-            }
             if(draft&&draft->approval_pending&&draft->approval_pending()){
                 scroll_transcript_bottom();
                 draft->text.assign(rl_line_buffer,static_cast<size_t>(rl_end));
@@ -479,11 +469,16 @@ static char *read_input(const char *prompt,const char *fallback,bool secret,cons
                 fputs("\r\033[2K",stdout);
                 return nullptr;
             }
-            if(draft&&!rl_end&&!hint_visible){
-                const int width=terminal_columns()-ui_width(prompt)-1;
+            // An empty input says how to reach settings; a lone "/" says that
+            // Enter opens them and that typing on names a command. The menu
+            // never opens by itself, so a pause after "/" (slow typing, an input
+            // method composing the next letters) cannot swallow a command.
+            if(draft&&!hint_visible&&(!rl_end||(rl_end==1&&rl_point==1&&rl_line_buffer[0]=='/'))){
+                const bool slash=rl_end==1;
+                const int width=terminal_columns()-ui_width(prompt)-(slash?3:0)-1;
                 if(width>0){
-                    const auto hint=ui_paint(Tone::Dim,ui_clip(tr("输入 / 进入设置"),width));
-                    printf("\0337%s\0338",hint.c_str());
+                    const auto hint=ui_paint(Tone::Dim,ui_clip(slash?tr("回车进入设置，或继续输入指令名"):tr("输入 / 进入设置"),width));
+                    printf("\0337%s%s\0338",slash?"  ":"",hint.c_str());
                     fflush(stdout);
                     hint_visible=true;
                 }
@@ -511,11 +506,6 @@ static char *read_input(const char *prompt,const char *fallback,bool secret,cons
                 draft->cursor=rl_point;
                 fputs("\r\033[2K",stdout);
                 return strdup(session.state.action.c_str());
-            }
-            if(draft&&!session.state.done&&rl_last_func==rl_insert&&rl_end==1&&rl_line_buffer[0]=='/'){
-                if(slash_started==0)slash_started=monotime();
-            }else if(rl_end!=1||rl_line_buffer[0]!='/'){
-                slash_started=0;
             }
             if(!session.state.done&&rl_end>65536){
                 rl_replace_line("",0);rl_crlf();puts(tr("输入超过 64 KB，请缩短后重试。"));rl_on_new_line();rl_redisplay();

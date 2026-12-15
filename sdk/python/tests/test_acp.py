@@ -290,5 +290,18 @@ class AsyncAcpTests(AcpTestCase):
         self.assertEqual(waiting[-1], TurnEnd("cancelled"))
 
 
+class ParseUpdateTests(unittest.TestCase):
+    def test_thoughts_and_tool_meta(self):
+        from deskcode import ThoughtChunk
+        from deskcode.acp import parse_update
+        thought = parse_update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hm"}})
+        self.assertEqual(thought, ThoughtChunk("hm", thought.raw))
+        update = parse_update({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
+                               "_meta": {"exit_code": 0, "duration_ms": 12}})
+        self.assertIsInstance(update, ToolCallUpdate)
+        self.assertEqual(update.meta, {"exit_code": 0, "duration_ms": 12})
+        self.assertEqual(parse_update({"sessionUpdate": "tool_call_update", "toolCallId": "t2"}).meta, {})
+
+
 if __name__ == "__main__":
     unittest.main()

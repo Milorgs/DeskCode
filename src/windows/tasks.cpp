@@ -6,7 +6,7 @@ namespace {
 struct Job {
     int id=0;bool active=true,alive=true,cancelled=false,truncated=false;std::uint64_t dropped=0;
     bool retired=false;double retired_at=0;
-    bool thinking=false;double thinking_started=0,changed_at=0,turn_started=0;
+    bool thinking=false,compacting=false;double thinking_started=0,changed_at=0,turn_started=0;
     std::uint64_t tokens=0;int context=-1;bool shell_approval=false;std::string detail,pending_events;
     TokenUsage turn_usage{},session_usage{};
     std::string title,workspace,state="执行中",text;
@@ -50,7 +50,7 @@ void pump(Job &job){
             }
             used=k+1;
             job.changed_at=monotime();
-            if(event=='t'){job.thinking=true;job.thinking_started=monotime();job.detail.clear();continue;}
+            if(event=='t'||event=='s'){job.thinking=true;job.compacting=event=='s';job.thinking_started=monotime();job.detail.clear();continue;}
             if(event=='e'){job.thinking=false;continue;}
             job.thinking=false;
             job.detail.clear();
@@ -172,7 +172,7 @@ int Tasks::start(App &app,const std::string &task,const std::string &workspace){
     SECURITY_ATTRIBUTES attr{sizeof attr,nullptr,TRUE};job->cancellation.reset(CreateEventW(&attr,TRUE,FALSE,nullptr));if(!job->cancellation){seterr(&app,tr("无法创建状态管道。"));return -1;}
     for(HANDLE handle:{job->feed.get(),job->approval.get(),job->logs.get(),job->events.get()})SetHandleInformation(handle,HANDLE_FLAG_INHERIT,0);
     JsonPtr data(obj());
-    put(data.get(),"conversation_id",str(app.conversation_id.c_str()));put(data.get(),"config",copy(app.config));put(data.get(),"language",str(language_code()));put(data.get(),"root",str(root));put(data.get(),"config_dir",str(app.config_dir));put(data.get(),"conversation",json_object_new_boolean(app.conversation_worker));put(data.get(),"task",str(task.c_str()));
+    put(data.get(),"conversation_id",str(app.conversation_id.c_str()));put(data.get(),"controller",json_object_new_int64(static_cast<int64_t>(GetCurrentProcessId())));put(data.get(),"config",copy(app.config));put(data.get(),"language",str(language_code()));put(data.get(),"root",str(root));put(data.get(),"config_dir",str(app.config_dir));put(data.get(),"conversation",json_object_new_boolean(app.conversation_worker));put(data.get(),"task",str(task.c_str()));
     put(data.get(),"yes",json_object_new_boolean(app.yes));put(data.get(),"auto_edit",json_object_new_boolean(app.auto_edit));put(data.get(),"guided_approval",json_object_new_boolean(app.guided_approval));
     put(data.get(),"columns",json_object_new_int(terminal_columns()));put(data.get(),"ansi",json_object_new_boolean(terminal_supports_ansi()));
     put(data.get(),"shell",json_object_new_boolean(app.shell));put(data.get(),"sandbox",json_object_new_boolean(app.sandbox));put(data.get(),"sandbox_no_net",json_object_new_boolean(app.sandbox_no_net));put(data.get(),"notify",json_object_new_boolean(app.notify));put(data.get(),"desktop",json_object_new_boolean(app.desktop));put(data.get(),"record",json_object_new_boolean(app.record));put(data.get(),"verbose",json_object_new_boolean(app.verbose));put(data.get(),"max_steps",json_object_new_int(app.max_steps));
@@ -203,6 +203,7 @@ J *Tasks::snapshot(){
         put(entry,"changed_at",json_object_new_double(job->changed_at));
         bool thinking=job->thinking&&job->active&&!job->cancelled;
         put(entry,"thinking",json_object_new_boolean(thinking));
+        put(entry,"compacting",json_object_new_boolean(thinking&&job->compacting));
         put(entry,"thinking_seconds",json_object_new_double(thinking?monotime()-job->thinking_started:0));
         put(entry,"turn_seconds",json_object_new_double(job->active&&job->turn_started>0?monotime()-job->turn_started:0));
         put(entry,"tokens",json_object_new_int64(static_cast<int64_t>(job->tokens)));
@@ -250,6 +251,11 @@ int task_worker(std::intptr_t raw){
     app.yes=bget(data.get(),"yes");app.auto_edit=bget(data.get(),"auto_edit");app.shell=bget(data.get(),"shell");if(get(data.get(),"sandbox"))app.sandbox=bget(data.get(),"sandbox");app.sandbox_no_net=bget(data.get(),"sandbox_no_net");app.notify=bget(data.get(),"notify");app.desktop=bget(data.get(),"desktop");app.record=bget(data.get(),"record");app.verbose=bget(data.get(),"verbose");app.max_steps=iget(data.get(),"max_steps",0);app.task_events=static_cast<std::intptr_t>(json_object_get_int64(get(data.get(),"events")));
     app.conversation_id=sget(data.get(),"conversation_id");
     app.plan_mode=bget(data.get(),"plan_mode");
+    ConversationLock conversation_lock;
+    if(!app.conversation_id.empty()&&!conversation_lock.acquire(app,app.conversation_id,"terminal",json_object_get_int64(get(data.get(),"controller")),5)){
+        fprintf(stderr,"%s\n",conversation_busy_text(conversation_user(app,app.conversation_id)));
+        return 1;
+    }
     if(!app.conversation_id.empty())app.messages=history_context(app,app.conversation_id);
     WinHandle events(reinterpret_cast<HANDLE>(app.task_events)),cancel(reinterpret_cast<HANDLE>(static_cast<std::intptr_t>(json_object_get_int64(get(data.get(),"cancel")))));
     SetHandleInformation(control.get(),HANDLE_FLAG_INHERIT,0);SetHandleInformation(events.get(),HANDLE_FLAG_INHERIT,0);SetHandleInformation(cancel.get(),HANDLE_FLAG_INHERIT,0);

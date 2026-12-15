@@ -9,6 +9,7 @@
 #ifndef _WIN32
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <poll.h>
 #include <wchar.h>
 #endif
@@ -18,6 +19,7 @@
 #include <cstdarg>
 #include <cerrno>
 #include <cctype>
+#include <charconv>
 
 #ifndef _WIN32
 static void on_signal(int number){
@@ -122,6 +124,7 @@ static void status(App *a){
         putchar('\n');
     };
     row("模型",sget(a->config,"model"));
+    row("上下文预算（词元）",std::to_string(model_context_window(a->config)).c_str());
     row("接口",sget(a->config,"protocol"));
     row("目录",a->root);
     row("批准",permission_name(*a));
@@ -175,23 +178,21 @@ static J *editable_model_config(const App &app){
     if(!app.conversation_id.empty())use_reasoning(config,profile_reasoning(app));
     return config;
 }
-// Ready-made provider entries so a first run needs only an API key. Every
-// preset is a plain OpenAI-compatible or Anthropic endpoint; nothing is added
-// to requests beyond what the user configures.
-struct ProviderPreset {const char *label,*slug,*protocol,*base_url,*model,*key;};
-static const ProviderPreset provider_presets[]={
-    {"OpenAI接口","","openai","https://api.openai.com/v1","",""},
-    {"Anthropic接口","","anthropic","https://api.anthropic.com/v1","",""},
-    {"DeepSeek","deepseek","openai","https://api.deepseek.com/v1","deepseek-chat",""},
-    {"Kimi（月之暗面）","kimi","openai","https://api.moonshot.cn/v1","",""},
-    {"通义千问（阿里云百炼）","qwen","openai","https://dashscope.aliyuncs.com/compatible-mode/v1","qwen-plus",""},
-    {"智谱 GLM","glm","openai","https://open.bigmodel.cn/api/paas/v4","glm-4-plus",""},
-    {"硅基流动 SiliconFlow","siliconflow","openai","https://api.siliconflow.cn/v1","",""},
-    {"OpenRouter","openrouter","openai","https://openrouter.ai/api/v1","",""},
-    {"Ollama 本地模型","ollama","openai","http://127.0.0.1:11434/v1","","ollama"},
-};
 static int number(Tasks &jobs,int maximum,int initial=-1);
 static int arrow_menu(Tasks &jobs,const std::vector<std::string> &items,int initial=-1,bool allow_escape=true,const std::function<void()> &on_resize={},int header_rows=0);
+static void select_model_id(J *config,const std::string &id,J *catalog){
+    if(id!=sget(config,"model")){
+        json_object_object_del(config,"context_window");
+        json_object_object_del(config,"reported_context_window");
+    }
+    put(config,"model",str(id.c_str()));
+    for(size_t i=0;i<alen(catalog);++i){
+        J *entry=at(catalog,i);
+        if(id!=sget(entry,"id"))continue;
+        if(J *window=get(entry,"reported_context_window"))put(config,"reported_context_window",copy(window));
+        break;
+    }
+}
 // Offer the provider's live model list when it answers, otherwise fall back to
 // typing an ID. Listing models is a free GET and sends no conversation data.
 static bool choose_model_id(App *a,Tasks &jobs,J *candidate,const char *suggestion){
@@ -209,7 +210,7 @@ static bool choose_model_id(App *a,Tasks &jobs,J *candidate,const char *suggesti
         std::vector<std::string> options;
         int initial=1;
         for(size_t i=0;i<count;i++){
-            options.emplace_back(json_object_get_string(at(models.get(),i)));
+            options.emplace_back(sget(at(models.get(),i),"id"));
             if(options.back()==current)initial=static_cast<int>(i)+1;
         }
         options.emplace_back(tr("手动输入模型 ID"));
@@ -224,14 +225,14 @@ static bool choose_model_id(App *a,Tasks &jobs,J *candidate,const char *suggesti
         int choice=arrow_menu(jobs,options,initial,true,draw_heading,spaced_interface()?3:2);
         if(choice<=0)return false;
         if(static_cast<size_t>(choice)<=count){
-            put(candidate,"model",str(options[static_cast<size_t>(choice-1)].c_str()));
+            select_model_id(candidate,options[static_cast<size_t>(choice-1)],models.get());
             return true;
         }
     }else menu_text(tr("未获取到在线模型列表，请手动输入模型 ID。"));
     if(count)clear_page();
     char *model=field(tr("模型名称"),current.c_str(),false);
     if(!model)return false;
-    put(candidate,"model",str(model));
+    select_model_id(candidate,model,models.get());
     free(model);
     return true;
 }
@@ -277,26 +278,11 @@ static int configure(App *a,Tasks &jobs,const char *name,const ProviderPreset *p
     put(candidate,"base_url",str(base));
     free(base);
     if(normalize_base_url(a,candidate))return -1;
-    bool host_changed=changed;
-    CURLU *old=curl_url(),*next=curl_url();
-    char *h1=NULL,*h2=NULL,*s1=NULL,*s2=NULL,*p1=NULL,*p2=NULL;
-    curl_url_set(old,CURLUPART_URL,sget(a->config,"base_url"),0);
-    curl_url_set(next,CURLUPART_URL,sget(candidate,"base_url"),0);
-    curl_url_get(old,CURLUPART_HOST,&h1,0);
-    curl_url_get(next,CURLUPART_HOST,&h2,0);
-    curl_url_get(old,CURLUPART_SCHEME,&s1,0);
-    curl_url_get(next,CURLUPART_SCHEME,&s2,0);
-    curl_url_get(old,CURLUPART_PORT,&p1,CURLU_DEFAULT_PORT);
-    curl_url_get(next,CURLUPART_PORT,&p2,CURLU_DEFAULT_PORT);
-    host_changed=host_changed||!h1||!h2||strcmp(h1,h2)||!s1||!s2||strcmp(s1,s2)||!p1||!p2||strcmp(p1,p2);
-    curl_free(h1);
-    curl_free(h2);
-    curl_free(s1);
-    curl_free(s2);
-    curl_free(p1);
-    curl_free(p2);
-    curl_url_cleanup(old);
-    curl_url_cleanup(next);
+    if(changed||strcmp(sget(candidate,"base_url"),sget(a->config,"base_url"))){
+        json_object_object_del(candidate,"context_window");
+        json_object_object_del(candidate,"reported_context_window");
+    }
+    const bool host_changed=changed||!same_endpoint(sget(a->config,"base_url"),sget(candidate,"base_url"));
     // A key never follows the configuration to a different host.
     if(host_changed)put(candidate,"api_key",str(""));
     if(fresh&&preset&&*preset->key)put(candidate,"api_key",str(preset->key));
@@ -317,16 +303,36 @@ static int configure(App *a,Tasks &jobs,const char *name,const ProviderPreset *p
         page_rule();
         printf("  %s %s (%s)\n",ui_paint(Tone::Dim,tr("模型")).c_str(),ui_clip(sget(candidate,"model"),std::max(12,width-10)).c_str(),sget(candidate,"protocol"));
         printf("  %s %s\n",ui_paint(Tone::Dim,tr("地址")).c_str(),ui_clip(sget(candidate,"base_url"),std::max(12,width-10)).c_str());
+        printf("  %s %d\n",ui_paint(Tone::Dim,tr("上下文预算（词元）")).c_str(),model_context_window(candidate));
     };
-    std::string test_error;
+    std::string test_error,window_error;
     for(;;){
         draw_confirmation();
+        if(!window_error.empty()){menu_text(window_error.c_str());window_error.clear();}
         if(!test_error.empty()){
             menu_text(tr("连接测试失败。你可以保留配置并稍后测试。"));
             menu_text(test_error.c_str());
         }
-        int action=menu_choices(jobs,tr("\n  [1] 测试连接并保存（少量 API 用量）\n  [2] 直接保存，稍后测试\n  [0] 取消"),nullptr,2);
+        int action=menu_choices(jobs,tr("\n  [1] 测试连接并保存（少量 API 用量）\n  [2] 直接保存，稍后测试\n  [3] 设置上下文窗口\n  [0] 取消"),nullptr,2);
         if(action<=0)return 0;
+        if(action==3){
+            const std::string previous=std::to_string(iget(candidate,"context_window",0));
+            std::unique_ptr<char,decltype(&free)> raw(field(tr("窗口词元数（如 200K、1M，0 自动）"),previous.c_str(),false),free);
+            if(!raw){if(input_closed)return 0;continue;}
+            std::string_view value(raw.get());
+            int factor=1,tokens=0;
+            if(value.ends_with('K')||value.ends_with('k'))factor=1000;
+            if(value.ends_with('M')||value.ends_with('m'))factor=1000000;
+            if(factor>1)value.remove_suffix(1);
+            auto parsed=std::from_chars(value.data(),value.data()+value.size(),tokens);
+            if(parsed.ec!=std::errc{}||parsed.ptr!=value.data()+value.size()||tokens<0||tokens>INT_MAX/factor){
+                window_error=tr("请输入有效的窗口词元数。");
+                continue;
+            }
+            if(tokens)put(candidate,"context_window",json_object_new_int(tokens*factor));
+            else json_object_object_del(candidate,"context_window");
+            continue;
+        }
         if(action==2||!api_check(a,candidate))break;
         if(interrupted||input_closed)return 0;
         test_error=a->error;
@@ -342,11 +348,11 @@ static int add_model(App *a,Tasks &jobs,const char *preset_name){
     };
     draw_header();
     std::vector<std::string> options;
-    for(const auto &preset:provider_presets)options.emplace_back(tr(preset.label));
+    for(const auto &preset:provider_presets())options.emplace_back(tr(preset.label));
     options.emplace_back(tr("返回"));
     int choice=arrow_menu(jobs,options,1,true,draw_header,spaced_interface()?3:2);
     if(choice<=0)return 0;
-    const ProviderPreset &preset=provider_presets[static_cast<size_t>(choice-1)];
+    const ProviderPreset &preset=provider_presets()[static_cast<size_t>(choice-1)];
     char fallback[64];
     int number=1;
     if(*preset.slug){
@@ -396,10 +402,10 @@ static int select_model(App *a,Tasks &jobs){
                 a->config=chosen;
                 a->config_revision++;
                 desktop_clear(a);
-                reset_session(a);
+                carry_context(*a);
             }
             char message[512];
-            snprintf(message,sizeof message,tr("本对话已选择模型：%s"),sget(entry,"model"));
+            snprintf(message,sizeof message,tr("本对话改用 %s，之前的内容它都能看到。"),sget(entry,"model"));
             set_notice(message);
             return 0;
         }
@@ -480,18 +486,19 @@ static void language_menu(App *a,Tasks &jobs){
 static void model_id_menu(App *a,Tasks &jobs){
     clear_page();
     int choice=menu_choices(jobs,tr("\n切换模型 ID\n  [1] 从在线列表选择\n  [2] 手动输入\n  [0] 返回"));std::string model;
+    JsonPtr models;
     if(choice==1){
-        JsonPtr models(api_models(a,a->config));
+        models.reset(api_models(a,a->config));
         if(!models){fprintf(stderr,"%s\n",a->error);return;}
         std::vector<std::string> options;
-        for(size_t i=0;i<alen(models.get());i++)options.emplace_back(json_object_get_string(at(models.get(),i)));
+        for(size_t i=0;i<alen(models.get());i++)options.emplace_back(sget(at(models.get(),i),"id"));
         options.emplace_back(tr("返回"));
         int index=arrow_menu(jobs,options);
         if(index<=0)return;
-        model=json_object_get_string(at(models.get(),static_cast<size_t>(index-1)));
+        model=options[static_cast<size_t>(index-1)];
     }else if(choice==2)model=request_text(jobs,tr("模型 ID（回车返回）："));
     if(model.empty())return;
-    JsonPtr candidate(editable_model_config(*a));put(candidate.get(),"model",str(model.c_str()));
+    JsonPtr candidate(editable_model_config(*a));select_model_id(candidate.get(),model,models.get());
     if(save_config(a,candidate.get()))fprintf(stderr,"%s\n",a->error);
     else set_notice(tr("已保存模型设置。"));
 }
@@ -642,37 +649,14 @@ static size_t show_conversation_history(App &app,const Conversation &item){
     }
     return shown;
 }
-static std::string conversation_title(std::string_view source,bool automatic){
-    if(!valid_utf8(source))return {};
-    auto first=source.find_first_not_of(" \t\r\n");
-    if(first==std::string_view::npos)return {};
-    source.remove_prefix(first);
-    if(automatic){
-        for(std::string_view prefix:{"请帮我","能帮我","帮我","请你","Please ","please ","Can you ","Could you "})
-            if(source.starts_with(prefix)&&source.size()>prefix.size()){source.remove_prefix(prefix.size());break;}
-    }
-    std::string title;bool gap=false;size_t count=0;
-    while(!source.empty()){
-        auto byte=static_cast<unsigned char>(source.front());
-        if(automatic&&!title.empty()&&(byte=='\n'||byte=='\r'||byte=='?'||byte=='!'||source.starts_with("。")||source.starts_with("？")||source.starts_with("！")))break;
-        if(byte<=32||byte==127){gap=!title.empty();source.remove_prefix(1);continue;}
-        size_t width=byte<0x80?1:byte<0xe0?2:byte<0xf0?3:4;
-        if(count+(gap?1:0)>=48){title+="…";break;}
-        if(gap){title+=' ';count++;gap=false;}
-        title.append(source.substr(0,width));source.remove_prefix(width);count++;
-    }
-    return title;
-}
 static const char *title_of(const Conversation &item){return item.title.empty()?tr("新对话"):item.title.c_str();}
 
 static void sync_conversation_model(App &app,Conversation &item){
     const bool changed=!same_model(item.config.get(),app.config);
     use_reasoning(app.config,get(item.config.get(),"reasoning_effort"));
-    if(changed){
-        if(item.messages)item.messages.reset(arr());
-        item.reset_context=true;
-        item.sync_messages=false;
-    }
+    // The worker hands its context to the new model itself (it sees the
+    // config change); a copy held here is converted the same way.
+    if(changed&&item.messages)item.messages.reset(context_for_model(item.messages.get()));
     for(auto &request:item.queue){
         J *config=copy(app.config);
         use_reasoning(config,get(get(request.settings.get(),"config"),"reasoning_effort"));
@@ -839,7 +823,7 @@ public:
                     item.displayed+=used;
                 }
                 if(!has_composer()&&state&&bget(state,"thinking")){
-                    terminal_activity(std::string(tr("正在思考…"))+" "+elapsed_label(json_object_get_double(get(state,"thinking_seconds"))));
+                    terminal_activity(std::string(thinking_label(state))+" "+elapsed_label(json_object_get_double(get(state,"thinking_seconds"))));
                 }else if(!has_composer()&&state&&!bget(state,"active")){
                     terminal_activity(std::string(sget(state,"state"))+" · "+title_of(item));
                 }else if(!has_composer())terminal_activity("");
@@ -870,7 +854,7 @@ public:
             auto title=live_header&&thinking?clipped(title_of(item),std::max(4,columns-48)):std::string(title_of(item));
             std::string text=prefix+title;
             if(thinking){
-                text+=" · "+std::string(tr("正在思考…"));
+                text+=" · "+std::string(thinking_label(state));
                 if(live_header)text+=" "+elapsed_label(json_object_get_double(get(state,"thinking_seconds")));
             }
             rows_text.push_back({std::move(text),approval});
@@ -893,6 +877,9 @@ public:
             fputs("\0338",stdout);fflush(stdout);
         }else if(rows_text.size()>1)terminal_message("\n"+header+"\n");
     }
+    static const char *thinking_label(J *state){
+        return tr(bget(state,"compacting")?"正在压缩上下文…":"正在思考…");
+    }
     void draw_chat_activity(J *state){
         if(!bget(state,"active")||bget(state,"awaiting_approval")){
             terminal_activity("");
@@ -900,7 +887,7 @@ public:
         }
         const bool thinking=bget(state,"thinking");
         std::string text=std::string(ui_spinner(static_cast<size_t>(monotime()*9)))+" ";
-        text+=tr(thinking?"正在思考…":"正在执行…");
+        text+=thinking?thinking_label(state):tr("正在执行…");
         text+=" "+elapsed_label(json_object_get_double(get(state,thinking?"thinking_seconds":"turn_seconds")));
         auto tokens=json_object_get_uint64(get(state,"tokens"));
         if(tokens){
@@ -1474,7 +1461,8 @@ static bool chat(App *a,Tasks &jobs,Conversation *conversation=nullptr,Conversat
         if(composer){
             // Park the cursor on the frame's input row; draw_composer paints the
             // rule above it and the status below it.
-            printf("\033[%d;1H\033[2K",terminal_rows()-2);
+            // A thin caret leaves the character under the cursor readable.
+            printf("\033[6 q\033[0m\033[%d;1H\033[2K",terminal_rows()-2);
             fflush(stdout);
         }
         const char *prompt=tr("❯ ");
@@ -1482,6 +1470,7 @@ static bool chat(App *a,Tasks &jobs,Conversation *conversation=nullptr,Conversat
             jobs.refresh();
             if(jobs.on_idle)jobs.on_idle();
         },&draft):jobs.readline(prompt),free);
+        if(composer){fputs("\033[0 q",stdout);fflush(stdout);}
         if(guided&&draft.paused){
             // The approval panel must be on screen before the choices wait for
             // a key; otherwise it arrives later and lands on the input row.
@@ -1611,15 +1600,7 @@ static bool chat(App *a,Tasks &jobs,Conversation *conversation=nullptr,Conversat
         if(trimmed=="/clear"){local_action(4);continue;}
         if(trimmed=="/commands"){show_custom_commands(*a);continue;}
         if(trimmed=="/skills"){
-            auto skills=list_skills(*a);
-            std::string body;
-            for(const auto &skill:skills){
-                if(!body.empty())body+='\n';
-                body+="/"+skill.name+" ("+skill.scope+")";
-                if(!skill.description.empty())body+=" — "+ui_clip(skill.description,90);
-            }
-            if(body.empty())body=tr("暂无技能。把 <名称>/SKILL.md 放进 .deskcode/skills/、.claude/skills/ 或用户配置目录的 skills/，或安装插件。");
-            inline_box(tr("技能"),body);
+            inline_box(tr("技能"),skills_listing(*a));
             continue;
         }
         if(trimmed=="/plugins"){
@@ -1832,16 +1813,16 @@ static bool chat(App *a,Tasks &jobs,Conversation *conversation=nullptr,Conversat
             }
             if(conversation&&!conversation->id.empty()&&!conversation->reset_context){
                 J *latest=history_context(*a,conversation->id);
-                if(alen(latest)>alen(a->messages)){
+                if(alen(latest)){
                     json_object_put(a->messages);
                     a->messages=latest;
                 }else json_object_put(latest);
             }
             a->error[0]=0;
             if(screen&&screen->has_composer())
-                terminal_activity(std::string("⠋ ")+tr("正在生成上下文摘要…"));
+                terminal_activity(std::string("⠋ ")+tr("正在压缩上下文…"));
             else
-                terminal_message(ui_paint(Tone::Dim,std::string("  ")+tr("正在生成上下文摘要…"))+"\n");
+                terminal_message(ui_paint(Tone::Dim,std::string("  ")+tr("正在压缩上下文…"))+"\n");
             std::string summary;
             const bool ok=compact_conversation(*a,summary);
             terminal_activity("");
@@ -1990,6 +1971,7 @@ static void conversation_menu(App *a,Tasks &jobs,std::vector<Conversation> &item
         }else if(!new_chat){
             clear_page();
             menu_text(tr("\n选择对话"));
+            show_notice();
             if(items.empty())menu_text(tr("还没有对话。"));
             std::vector<std::string> options;
             for(auto &item:items){
@@ -2052,6 +2034,10 @@ static void conversation_menu(App *a,Tasks &jobs,std::vector<Conversation> &item
         }
         auto selected=items.begin()+(choice-1);
         auto &item=*selected;
+        if(const std::string user=conversation_user(*a,item.id,current_process_id());!user.empty()){
+            set_notice(conversation_busy_text(user));
+            continue;
+        }
         JsonPtr previous(a->messages);
         a->messages=item.messages.release();
         a->conversation_id=item.id;
@@ -2084,6 +2070,16 @@ static void conversation_menu(App *a,Tasks &jobs,std::vector<Conversation> &item
         if(interrupted==SIGINT)interrupted=0;
     }
 }
+#ifdef __linux__
+// The desktop launcher restarts on exit 75 after an atomic local install.
+struct DesktopUpdateReady {};
+static bool desktop_binary_replaced(const char *path){
+    struct stat current{},installed{};
+    return stat("/proc/self/exe",&current)==0&&stat(path,&installed)==0&&
+           S_ISREG(installed.st_mode)&&access(path,X_OK)==0&&
+           (current.st_dev!=installed.st_dev||current.st_ino!=installed.st_ino);
+}
+#endif
 static int menu(App *a,int start_mode=0){
     InterfaceScreen interface;
     std::string notice;
@@ -2108,8 +2104,22 @@ static int menu(App *a,int start_mode=0){
         conversation.yes=saved_approval?approval=="full":a->yes;
         conversation.auto_edit=saved_approval?approval=="edit":a->auto_edit;
     }
+#ifdef __linux__
+    const char *desktop_binary=env_value("DESK_DESKTOP_UPDATE_PATH");
+    bool at_home=false;
+    double next_check=0;
+#endif
     jobs.on_idle=[&]{
         advance_conversations(jobs,conversations);
+#ifdef __linux__
+        if(!desktop_binary||!at_home||monotime()<next_check)return;
+        next_check=monotime()+1;
+        if(!desktop_binary_replaced(desktop_binary))return;
+        for(const auto &item:conversations)if(!item.draft.empty()||!item.queue.empty())return;
+        JsonPtr states(jobs.snapshot());
+        for(size_t i=0;i<alen(states.get());i++)if(bget(at(states.get(),i),"active"))return;
+        throw DesktopUpdateReady{};
+#endif
     };
     if(start_mode)conversation_menu(a,jobs,conversations,start_mode);
     for(;;){
@@ -2145,7 +2155,13 @@ static int menu(App *a,int start_mode=0){
             page_rule();
         };
         draw_home();
+#ifdef __linux__
+        at_home=true;
+#endif
         int choice=arrow_menu(jobs,{tr("开始对话"),tr("选择模型"),tr("添加模型"),tr("MCP 服务"),tr("设置"),tr("退出")},first_run?3:-1,false,draw_home);
+#ifdef __linux__
+        at_home=false;
+#endif
         if(choice<0){if(interrupted==SIGINT&&!input_closed)continue;return 0;}
         if(!choice)return 0;
         int rc=0;
@@ -2305,13 +2321,13 @@ static int run_once(App &a,const char *task,bool json_output){
             put(usage,"output",json_object_new_int64(static_cast<int64_t>(std::min<std::uint64_t>(a.turn_usage.output,INT64_MAX))));
             put(usage,"cache_read",json_object_new_int64(static_cast<int64_t>(std::min<std::uint64_t>(a.turn_usage.cache_read,INT64_MAX))));
             if(a.turn_usage.priced){
-                put(usage,"cost",json_object_new_double(a.turn_usage.cost));
+                put(usage,"cost",json_number(a.turn_usage.cost));
                 if(*sget(a.config,"price_currency"))put(usage,"currency",str(sget(a.config,"price_currency")));
             }
             put(result.get(),"usage",usage);
         }
         if(a.plan_mode)put(result.get(),"plan_submitted",json_object_new_boolean(a.plan_submitted));
-        put(result.get(),"elapsed_seconds",json_object_new_double(static_cast<double>(static_cast<long long>((monotime()-started)*10))/10));
+        put(result.get(),"elapsed_seconds",json_number(static_cast<double>(static_cast<long long>((monotime()-started)*10))/10));
         put(result.get(),"tools",a.trace?copy(a.trace):arr());
         put(result.get(),"version",str(VERSION));
         const char *text=json_object_to_json_string_ext(result.get(),JSON_C_TO_STRING_PLAIN);
@@ -2395,7 +2411,7 @@ static int run_cli(int argc,char **argv){
             sub_argv.push_back(argv[++i]);
             continue;
         }
-        if(in_serve_or_attach&&(!strcmp(arg,"--json")||(!strncmp(arg,"http",4)&&arg[0]!='-'))){
+        if(in_serve_or_attach&&(!strcmp(arg,"--json")||!strcmp(arg,"--no-session")||(!strncmp(arg,"http",4)&&arg[0]!='-'))){
             sub_argv.push_back(argv[i]);
             continue;
         }
@@ -2561,6 +2577,9 @@ int desk_main(int argc,char **argv){
     }
     int result=1;
     try { result=run_cli(argc,argv); }
+#ifdef __linux__
+    catch(const DesktopUpdateReady &) { result=75; }
+#endif
     catch(const std::bad_alloc &) { fputs(tr("内存不足，本次任务已停止。\n"),stderr); }
     catch(const std::exception &) { fputs(tr("程序发生内部错误，本次任务已停止。\n"),stderr); }
     curl_global_cleanup();

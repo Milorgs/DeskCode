@@ -19,6 +19,11 @@ std::string ui_clip(std::string_view text,int width);
 // width is unknown (pipes, some test harnesses), so nothing is lost there.
 std::string ui_fit(std::string_view text,int margin);
 std::vector<std::string> ui_wrap(std::string_view text,int width);
+// Cells taken by the run of narrow, non-space characters that starts `text`
+// (an English word, a path, "Ctrl+D"); colour sequences inside cost nothing.
+// Wrapping keeps such a run whole when it fits on the next line, while wide
+// (CJK) text still breaks between any two characters.
+int ui_word_width(std::string_view text);
 std::string ui_box(std::string_view title,std::string_view body,int width);
 // Streaming Markdown renderer for assistant replies. Text can arrive in any
 // chunking; headings, lists, quotes, **bold**, `code` and fenced blocks are

@@ -145,6 +145,85 @@ void platform_initialize(){}
 const char *env_value(const char *name){return std::getenv(name);}
 #endif
 
+// Splits transcript text into rows of at most `limit` cells: a leading
+// indent (up to four spaces) hangs under wrapped rows, colour carries over,
+// and narrow words move to the next row whole (see ui_word_width).
+void layout_transcript_rows(std::string_view text,int limit,std::vector<std::string> &lines){
+    std::string row,style;
+    int cells=0,indent=0;
+    bool leading=true;
+    // Inside a run of narrow characters, kept whole like ui_wrap does.
+    bool in_word=false;
+    auto break_row=[&](int next_width){
+        lines.push_back(std::move(row));
+        row=style;
+        cells=0;
+        if(indent>0&&indent+next_width<limit){
+            row.append(static_cast<size_t>(indent),' ');
+            cells=indent;
+        }
+    };
+    for(size_t i=0;i<text.size();){
+        auto c=static_cast<unsigned char>(text[i]);
+        if(c==0x1b&&i+1<text.size()&&text[i+1]=='['){
+            const size_t start=i;
+            i+=2;
+            while(i<text.size()&&!(text[i]>='@'&&text[i]<='~'))i++;
+            if(i<text.size()&&text[i++]=='m'){
+                auto sgr=text.substr(start,i-start);
+                row+=sgr;
+                if(sgr=="\033[0m"||sgr=="\033[m")style.clear();
+                else style+=sgr;
+            }
+            continue;
+        }
+        if(c=='\n'){
+            lines.push_back(std::move(row));
+            row=style;
+            cells=0;
+            indent=0;
+            leading=true;
+            in_word=false;
+            i++;
+            continue;
+        }
+        if(c=='\t'){
+            leading=false;
+            in_word=false;
+            int count=std::min(8-cells%8,limit-cells);
+            row.append(static_cast<size_t>(count),' ');
+            cells+=count;
+            i++;
+            continue;
+        }
+        if(c<32||c==127){i++;continue;}
+        if(leading&&c==' '&&indent<4&&indent+8<limit)indent++;
+        else leading=false;
+        size_t size=c<0x80?1:c<0xe0?2:c<0xf0?3:c<0xf8?4:1;
+        size=std::min(size,text.size()-i);
+        auto glyph=text.substr(i,size);
+        int width=ui_width(glyph);
+        if(c==' ')in_word=false;
+        else if(width==1&&!in_word){
+            // A word that does not fit moves to the next row whole, as long
+            // as it fits there; CJK text still breaks between characters.
+            const int word=ui_word_width(text.substr(i));
+            const int room=limit-(indent>0&&indent+word<limit?indent:0);
+            if(cells>indent&&cells+word>limit&&word<=room)break_row(word);
+        }
+        if(width==1&&c!=' ')in_word=true;
+        else if(width>1)in_word=false;
+        if(cells+width>limit){
+            break_row(width);
+            // A space that would open the wrapped row only shifts it.
+            if(c==' '){i+=glyph.size();continue;}
+        }
+        row+=glyph;
+        cells+=width;
+        i+=glyph.size();
+    }
+}
+
 namespace {
 struct TranscriptViewport {
     int first=1,last=0,columns=0;
@@ -185,63 +264,7 @@ struct TranscriptViewport {
         if(travel>=3)pos=std::clamp(pos,size_t{1},travel-1);
         return {pos,len};
     }
-    void append_rows(std::string_view text){
-        const int limit=text_columns();
-        std::string row,style;
-        int cells=0,indent=0;
-        bool leading=true;
-        for(size_t i=0;i<text.size();){
-            auto c=static_cast<unsigned char>(text[i]);
-            if(c==0x1b&&i+1<text.size()&&text[i+1]=='['){
-                const size_t start=i;
-                i+=2;
-                while(i<text.size()&&!(text[i]>='@'&&text[i]<='~'))i++;
-                if(i<text.size()&&text[i++]=='m'){
-                    auto sgr=text.substr(start,i-start);
-                    row+=sgr;
-                    if(sgr=="\033[0m"||sgr=="\033[m")style.clear();
-                    else style+=sgr;
-                }
-                continue;
-            }
-            if(c=='\n'){
-                lines.push_back(std::move(row));
-                row=style;
-                cells=0;
-                indent=0;
-                leading=true;
-                i++;
-                continue;
-            }
-            if(c=='\t'){
-                leading=false;
-                int count=std::min(8-cells%8,limit-cells);
-                row.append(static_cast<size_t>(count),' ');
-                cells+=count;
-                i++;
-                continue;
-            }
-            if(c<32||c==127){i++;continue;}
-            if(leading&&c==' '&&indent<4&&indent+8<limit)indent++;
-            else leading=false;
-            size_t size=c<0x80?1:c<0xe0?2:c<0xf0?3:c<0xf8?4:1;
-            size=std::min(size,text.size()-i);
-            auto glyph=text.substr(i,size);
-            int width=ui_width(glyph);
-            if(cells+width>limit){
-                lines.push_back(std::move(row));
-                row=style;
-                cells=0;
-                if(indent>0&&indent+width<limit){
-                    row.append(static_cast<size_t>(indent),' ');
-                    cells=indent;
-                }
-            }
-            row+=glyph;
-            cells+=width;
-            i+=glyph.size();
-        }
-    }
+    void append_rows(std::string_view text){layout_transcript_rows(text,text_columns(),lines);}
     void draw_scrollbar_cell(int row,std::pair<size_t,size_t> thumb) const {
         const size_t slot=static_cast<size_t>(row-first);
         const bool in_thumb=slot>=thumb.first&&slot<thumb.first+thumb.second;

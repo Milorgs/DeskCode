@@ -120,7 +120,7 @@ for native,source in ((False,'file'),(True,'url'),(False,'paste')):
             send('1\n1\n');until('Connected. 2 tools available.')
             send('0\n0\n');until('❯ 1. Start chat')
             send('1\n1\nUse the MCP echo tool\n');until('MODEL_MCP_DONE')
-            send('/');until('❯ 1. Select model')
+            send('/\r');until('❯ 1. Select model')
             send('\x1b[B'*2);until('❯ 3. Approval mode')
             send('\n');until('❯ 1. Ask for approval')
             send('0\n');until('Reasoning:')

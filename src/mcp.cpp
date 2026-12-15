@@ -621,6 +621,7 @@ struct Client {
         std::string body=encoded(message);Transfer transfer{*this,id,notification,{},{},{},{},{},JsonPtr{},0,false};
         HttpHeaders headers;
         headers.append("Content-Type: application/json");headers.append("Accept: application/json, text/event-stream");
+        headers.append("Expect:"); // no 1 s wait on large bodies (see api_request)
         if(!session.empty())headers.append("Mcp-Session-Id: "+session);
         if(!version.empty())headers.append("MCP-Protocol-Version: "+version);
         J *configured=get(config.get(),"headers");if(configured){json_object_object_foreach(configured,key,value){headers.append(std::string(key)+": "+json_object_get_string(value));}}
@@ -973,7 +974,7 @@ J *mcp_call(App &app,const char *name,J *arguments){
     if(found==registry->tools.end())return err("Unknown MCP tool or invalid arguments.");
     auto &tool=found->second;
     std::string preview="MCP "+tool.client->name+" / "+tool.original+"\n"+encoded(arguments);
-    if(!approve(&app,preview.c_str(),Operation::Other,tr("调用 MCP 工具"))){J *result=err("MCP operation was not approved.");put(result,"denied",json_object_new_boolean(true));return result;}
+    if(!approve(&app,preview.c_str(),Operation::Other,tr("调用 MCP 工具")))return denied_result(&app,"MCP operation was not approved.");
     try{
         JsonPtr params(obj());put(params.get(),"name",str(tool.original.c_str()));put(params.get(),"arguments",copy(arguments));
         auto result=tool.client->request("tools/call",params.get());
@@ -1093,10 +1094,23 @@ void open_browser_best_effort(const std::string &url){
     const char *no_br=env_value("DESK_OAUTH_NO_BROWSER");
     if(no_br&&*no_br&&strcmp(no_br,"0"))return;
 #ifdef _WIN32
-    std::wstring wurl=wide(url);
-    std::wstring cmd=L"cmd.exe /c start \"\" "+quote_arg(wurl);
+    // The URL can come from a server's OAuth metadata, so it never passes
+    // through cmd.exe, which would expand %VARIABLES% (leaking environment
+    // values into the URL) and end quoting at a double quote. rundll32 hands
+    // the rest of its command line to the URL handler as is. A URL needs no
+    // literal quotes, spaces or control characters, so those are encoded.
+    std::string safe;
+    for(char c:url){
+        if(c=='"')safe+="%22";
+        else if(c==' ')safe+="%20";
+        else if(static_cast<unsigned char>(c)>=32&&c!=127)safe+=c;
+    }
+    const char *sysroot=env_value("SystemRoot");
+    if(!sysroot)return;
+    std::wstring exe=wide(sysroot)+L"\\System32\\rundll32.exe";
+    std::wstring cmd=quote_arg(exe)+L" url.dll,FileProtocolHandler "+wide(safe);
     STARTUPINFOW si{};si.cb=sizeof si;PROCESS_INFORMATION pi{};
-    if(CreateProcessW(nullptr,cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)){
+    if(CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)){
         CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
     }
 #else

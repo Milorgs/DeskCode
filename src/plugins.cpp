@@ -1,6 +1,7 @@
 // Skills (SKILL.md, compatible with Claude Code and the Agent Skills layout)
 // and plugins (Claude Code plugin layout: commands, skills, hooks, .mcp.json).
 #include "desk.hpp"
+#include "ui.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -111,6 +112,24 @@ std::vector<PluginInfo> enabled_plugins(const App &app){
     return all;
 }
 
+std::string skills_listing(const App &app){
+    std::string body;
+    for(const auto &skill:list_skills(app)){
+        if(!body.empty())body+='\n';
+        body+="/"+skill.name+" ("+skill.scope+")";
+        if(!skill.description.empty())body+=" — "+ui_clip(skill.description,90);
+        // Built-in commands are matched before skills, so typing this name
+        // runs the built-in; the model can still load the skill by name.
+        if(reserved_slash_command(skill.name)){
+            char note[256];
+            snprintf(note,sizeof note,tr("  与内置指令同名：输入 /%s 会执行内置指令，把技能改名后才能用斜杠调用"),skill.name.c_str());
+            body+="\n";
+            body+=note;
+        }
+    }
+    if(body.empty())body=tr("暂无技能。把 <名称>/SKILL.md 放进 .deskcode/skills/、.claude/skills/ 或用户配置目录的 skills/，或安装插件。");
+    return body;
+}
 std::vector<SkillInfo> list_skills(const App &app){
     std::vector<SkillInfo> out;
     std::set<std::string> seen;

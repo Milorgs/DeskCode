@@ -10,6 +10,7 @@
 
 1. **单次运行（`run` / `arun`）**：封装 `desk --json -p -`，返回结构化的 `RunResult`（状态、回复、词元拆分、费用、工具轨迹），并对异常输出中的 API Key 自动脱敏。
 2. **流式会话（`DeskAgent` / `AsyncDeskAgent`）**：通过 **Agent Client Protocol（`desk acp`）** 维护常驻会话，实时接收流式文本分片、工具调用、文件 Diff、任务清单（`plan`）事件，并通过 Python 回调控制每次工具权限审批或中途取消。
+3. **共享会话（`DeskServeClient`）**：连接正在运行的 `desk serve`，与桌面端、网页控制台和 `desk attach` 共用会话。
 
 ### 安装
 
@@ -83,6 +84,36 @@ with DeskAgent(on_permission=approve) as agent:
 
 内置权限策略：`allow_all`、`reject_all`（默认）、`allow_reads_only`。同样提供 `AsyncDeskAgent`（`async with AsyncDeskAgent(...) as agent:`）。
 
+推理内容以 `ThoughtChunk` 事件推送；`ToolCallUpdate.meta` 里有 `exit_code`、`duration_ms`、`added`、`removed` 等细节。
+
+### 3. 连接 `desk serve`（`DeskServeClient`）
+
+```python
+from deskcode import DeskServeClient
+
+client = DeskServeClient("http://127.0.0.1:7890", token="...")
+session = client.create_session(cwd=".", mode="ask")
+sid = session["id"]
+turn = None
+
+def ask():
+    global turn
+    turn = client.send_prompt(sid, "修复测试失败", attachments=[client.file_attachment("tests/test_app.py")])["turn_id"]
+
+for frame in client.stream_frames(sid, on_ready=ask):
+    if frame.name == "permission_request":
+        client.approve(sid, request_id=frame.data["request_id"], option="reject", feedback="先别改测试文件")
+    elif frame.update.get("sessionUpdate") == "agent_message_chunk":
+        print(frame.update["content"]["text"], end="", flush=True)
+    elif frame.name == "turn_done":
+        break
+
+print(client.changes(sid))                  # 本会话改过的文件
+client.rewind(sid, turn)                    # 撤回这一轮（同时还原文件）
+```
+
+断线后用 `stream_frames(sid, last_event_id=上次的 frame.id)` 接着收。会话会存入对话历史：`list_history()`、`resume_session(对话 ID)`、`rename_session()`、`close_session(forget=True)`。模型配置可以不经终端管理：`provider_presets()`、`list_models()`、`save_provider()`、`delete_provider()`、`set_active_provider()`；响应里不带密钥。接口说明见仓库的 `docs/serve-protocol.md`。
+
 ### 本地测试
 
 ```sh
@@ -126,6 +157,24 @@ with DeskAgent(on_permission=allow_all) as agent:
         if isinstance(event, TextChunk):
             print(event.text, end="", flush=True)
 ```
+
+Reasoning arrives as `ThoughtChunk` events, and `ToolCallUpdate.meta` holds `exit_code`, `duration_ms`, `added`, `removed` and similar details.
+
+### `desk serve` client
+
+```python
+from deskcode import DeskServeClient
+
+client = DeskServeClient("http://127.0.0.1:7890", token="...")
+sid = client.create_session(cwd=".", mode="edit")["id"]
+for frame in client.stream_frames(sid, on_ready=lambda: client.send_prompt(sid, "Fix the failing test")):
+    if frame.update.get("sessionUpdate") == "agent_message_chunk":
+        print(frame.update["content"]["text"], end="", flush=True)
+    elif frame.name == "turn_done":
+        break
+```
+
+Reconnect with `stream_frames(sid, last_event_id=frame.id)`. Sessions are saved: `list_history()`, `resume_session(conversation_id)`, `rewind()`, `compact()`, `set_model()`, `changes()`, `git_status()` and `close_session(forget=True)` cover the rest. Model configurations can be managed without a terminal: `provider_presets()`, `list_models()`, `save_provider()`, `delete_provider()` and `set_active_provider()`; responses never carry keys. See `docs/serve-protocol.md` in the repository.
 
 ### Tests
 

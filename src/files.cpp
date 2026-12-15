@@ -16,6 +16,95 @@
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #endif
 #include <regex>
+// The longest run of characters that every match of an ECMAScript pattern
+// must contain, so files and lines without it can skip std::regex entirely.
+// Empty whenever that cannot be told safely: alternation anywhere, or syntax
+// this reading does not follow. Groups, classes, escapes such as \d and
+// anything a quantifier can make optional end the current run.
+std::string required_literal(std::string_view pattern){
+    if(pattern.find('|')!=std::string_view::npos)return {};
+    std::string best,run;
+    auto close_run=[&]{if(run.size()>best.size())best=run;run.clear();};
+    bool last_literal=false;
+    for(size_t i=0;i<pattern.size();){
+        const char c=pattern[i];
+        if(c=='*'||c=='+'||c=='?'||c=='{'){
+            // A quantifier: '+' keeps one copy of a literal, the others may
+            // leave it out, and a lazy '?' after any of them changes nothing.
+            if(last_literal&&c!='+'&&!run.empty())run.pop_back();
+            close_run();
+            if(c=='{'){
+                const size_t end=pattern.find('}',i);
+                if(end==std::string_view::npos)return {};
+                i=end+1;
+            }else i++;
+            if(i<pattern.size()&&pattern[i]=='?')i++;
+            last_literal=false;
+            continue;
+        }
+        if(c=='\\'){
+            if(i+1>=pattern.size())return {};
+            const char e=pattern[i+1];
+            if(std::isalnum(static_cast<unsigned char>(e))){
+                // \d, \w, \b, \x41, \u0041, \1 and friends are not literals.
+                close_run();
+                last_literal=false;
+                i+=2;
+                // The hex digits, control letter (\cI) or further digits of a
+                // back-reference (\12) that an escape takes are no literals either.
+                if(std::isdigit(static_cast<unsigned char>(e))){
+                    while(i<pattern.size()&&std::isdigit(static_cast<unsigned char>(pattern[i])))i++;
+                }else{
+                    const size_t operand=e=='x'?2:e=='u'?4:e=='c'?1:0;
+                    i=std::min(pattern.size(),i+operand);
+                }
+                continue;
+            }
+            run+=e;
+            last_literal=true;
+            i+=2;
+            continue;
+        }
+        if(c=='['||c=='('){
+            close_run();
+            last_literal=false;
+            // Index of the ']' closing the class opened at `open`, or npos.
+            auto class_end=[&](size_t open){
+                for(size_t k=open+1;k<pattern.size();k++){
+                    if(pattern[k]=='\\'){k++;continue;}
+                    if(pattern[k]==']')return k;
+                }
+                return std::string_view::npos;
+            };
+            size_t close=std::string_view::npos;
+            if(c=='[')close=class_end(i);
+            else{
+                int depth=0;
+                for(size_t k=i;k<pattern.size();k++){
+                    const char d=pattern[k];
+                    if(d=='\\'){k++;continue;}
+                    if(d=='['){k=class_end(k);if(k==std::string_view::npos)break;continue;}
+                    if(d=='(')depth++;
+                    else if(d==')'&&--depth==0){close=k;break;}
+                }
+            }
+            if(close==std::string_view::npos)return {};
+            i=close+1;
+            continue;
+        }
+        if(c=='.'||c=='^'||c=='$'||c==')'||c==']'||c=='}'){
+            close_run();
+            last_literal=false;
+            i++;
+            continue;
+        }
+        run+=c;
+        last_literal=true;
+        i++;
+    }
+    close_run();
+    return best.size()>=3?best:std::string();
+}
 static bool compile_search_regex(const char *pattern,bool ci,std::regex &out){
     try{
         auto flags=std::regex::ECMAScript|std::regex::optimize;
@@ -61,13 +150,24 @@ int resolve_file(App *a,const char *path,char out[PATH_MAX]){
     fs::path resolved=fs::weakly_canonical(candidate,ec);
     if(ec){seterr(a,tr("无法解析文件路径。"));return -1;}
     if(!path_inside(root,resolved)){seterr(a,tr("文件工具只能访问工作目录。"));return -1;}
-    auto config=fs::weakly_canonical(fs_path(a->config_dir),ec);
-    if(!ec&&path_inside(config,resolved)){seterr(a,tr("文件工具不访问模型配置与密钥。"));return -1;}
+    if(*a->config_dir){
+        auto config=fs::weakly_canonical(fs_path(a->config_dir),ec);
+        bool in_config=!ec&&path_inside(config,resolved);
+        // Spelling alone is not enough on case-insensitive file systems (macOS,
+        // Windows), where ".CONFIG/desk-agent" is the same directory: compare
+        // each existing ancestor inside the workspace by identity as well.
+        std::error_code same_ec;
+        for(fs::path p=resolved;!in_config&&!ec&&path_inside(root,p);p=p.parent_path()){
+            in_config=fs::equivalent(p,config,same_ec)&&!same_ec;
+            if(p==root||!p.has_parent_path()||p.parent_path()==p)break;
+        }
+        if(in_config){seterr(a,tr("文件工具不访问模型配置与密钥。"));return -1;}
+    }
     for(const auto &part:resolved.lexically_relative(root)){
+        // Compared without case everywhere: macOS file systems usually ignore
+        // case, so ".GIT/hooks" would otherwise reach .git.
         std::string name=path_text(part);
-#ifdef _WIN32
         for(char &c:name)c=static_cast<char>(tolower(static_cast<unsigned char>(c)));
-#endif
         if(name==".git"||name==".desk-agent"||name==".ssh"||name==".gnupg"||(name.rfind(".env",0)==0&&(name.size()==4||name[4]=='.')&&name!=".env.example")){
             seterr(a,tr("文件工具不访问凭据、Git 内部文件或备份。"));return -1;
         }
@@ -204,16 +304,14 @@ struct FastTreeGuard {
     }
     static bool forbidden_leaf(std::string_view raw){
         if(raw.empty()||raw=="."||raw=="..")return true;
-#ifdef _WIN32
-        if(raw.find(':')!=std::string_view::npos||raw.back()=='.'||raw.back()==' ')return true;
         std::string name(raw);
         for(char &c:name)c=static_cast<char>(tolower(static_cast<unsigned char>(c)));
         std::string_view sv=name;
+#ifdef _WIN32
+        if(raw.find(':')!=std::string_view::npos||raw.back()=='.'||raw.back()==' ')return true;
         std::string_view base=sv.substr(0,sv.find('.'));
         if(base=="con"||base=="prn"||base=="aux"||base=="nul"||
            (base.size()==4&&(base.starts_with("com")||base.starts_with("lpt"))&&base[3]>='0'&&base[3]<='9'))return true;
-#else
-        std::string_view sv=raw;
 #endif
         return sv==".git"||sv==".desk-agent"||sv==".ssh"||sv==".gnupg"||
                (sv.starts_with(".env")&&(sv.size()==4||sv[4]=='.')&&sv!=".env.example");
@@ -332,6 +430,8 @@ struct Search {
     bool case_insensitive=false;
     bool use_regex=false;
     const std::regex *re=nullptr;
+    // Text every regex match contains (required_literal); empty when unknown.
+    std::string literal{};
     const char *file_pattern=nullptr;
     GitIgnore gitignore{};
     J *matches;
@@ -404,6 +504,13 @@ static void search_walk(Search *s,const fs::path &source,const std::string &full
     if(!utf8_text(data,n)){s->skipped++;free(data);return;}
     char *const limit=data+n;
     if(s->use_regex&&s->re){
+        // Lines are matched one at a time, so a line (or file) without the
+        // required literal cannot hold a match and never reaches std::regex.
+        auto holds_literal=[&](const char *from,const char *to){
+            const std::string_view text(from,static_cast<size_t>(to-from));
+            return (s->case_insensitive?find_ci(text,s->literal):text.find(s->literal))!=std::string_view::npos;
+        };
+        if(!s->literal.empty()&&!holds_literal(data,limit)){free(data);return;}
         size_t line=1;
         for(char *p=data;p<limit&&!search_limit(s);line++){
             char *end=static_cast<char *>(memchr(p,'\n',static_cast<size_t>(limit-p)));
@@ -411,7 +518,7 @@ static void search_walk(Search *s,const fs::path &source,const std::string &full
             char *clean_end=(end>p&&end[-1]=='\r')?end-1:end;
             const char *scan_end=(clean_end-p>4096)?p+4096:clean_end;
             std::cmatch cm;
-            if(std::regex_search(static_cast<const char *>(p),scan_end,cm,*s->re)){
+            if((s->literal.empty()||holds_literal(p,scan_end))&&std::regex_search(static_cast<const char *>(p),scan_end,cm,*s->re)){
                 char *found=const_cast<char *>(cm[0].first);
                 emit_search_match(s,rel.c_str(),line,p,found,clean_end);
             }
@@ -454,6 +561,7 @@ static J *file_search(App *a,J *args){
     std::error_code ec;auto status=fs::status(start_path,ec);
     if(ec||(!fs::is_directory(status)&&!fs::is_regular_file(status)))return err(tr("搜索路径须为存在的文件或目录。"));
     Search s={.app=a,.guard=FastTreeGuard(a),.query=query,.case_insensitive=ci,.use_regex=use_regex,.re=use_regex?&compiled:nullptr,.file_pattern=*file_pattern?file_pattern:nullptr,.matches=arr(),.until=monotime()+5};
+    if(use_regex)s.literal=required_literal(query);
     s.gitignore.load(a->root);
     std::string start_rel=path_text(start_path.lexically_relative(s.guard.root));
     if(start_rel==".")start_rel.clear();
@@ -522,6 +630,31 @@ std::string diff_preview(std::string_view before,std::string_view after,size_t f
     return out;
 }
 }
+// Preserve the intended result of a conflicted write for end-of-turn verification.
+static void attach_intended_digest(J *result,std::string_view intended){
+    char *digest=sha256(intended.data(),intended.size());
+    if(digest)put(result,"intended_sha256",str(digest));
+    free(digest);
+}
+static J *write_conflict(const char *message,std::string_view intended){
+    J *result=err(message);
+    attach_intended_digest(result,intended);
+    return result;
+}
+bool file_matches_digest(App *a,const std::string &target,const std::string &digest){
+    char full[PATH_MAX];
+    if(digest.empty()||resolve_file(a,target.c_str(),full)||target!=full)return false;
+    std::error_code ec;
+    if(!fs::is_regular_file(fs::symlink_status(fs_path(full),ec)))return false;
+    size_t size=0;
+    char *bytes=read_bytes(full,EDIT_FILE_LIMIT,&size);
+    if(!bytes)return false;
+    char *actual=sha256(bytes,size);
+    free(bytes);
+    const bool matches=actual&&digest==actual;
+    free(actual);
+    return matches;
+}
 static J *file_write(App *a,J *args,const std::string *edit_diff=nullptr,size_t edit_added=0,size_t edit_removed=0){
     const char *path=sget(args,"path"),*content=sget(args,"content");
     const size_t byte_limit=edit_diff?EDIT_FILE_LIMIT:FILE_LIMIT;
@@ -543,7 +676,7 @@ static J *file_write(App *a,J *args,const std::string *edit_diff=nullptr,size_t 
     free(hash);
     if(!matches){
         free(old);
-        return err(tr("文件已变化，或覆盖前未读取，请重新读取文件。"));
+        return write_conflict(tr("文件已变化，或覆盖前未读取，请重新读取文件。"),content);
     }
     size_t added=edit_added,removed=edit_removed;
     std::string diff;
@@ -558,9 +691,7 @@ static J *file_write(App *a,J *args,const std::string *edit_diff=nullptr,size_t 
     free(description);
     if(!allowed){
         free(old);
-        J *r=err(tr("用户拒绝写入，不要绕过。"));
-        put(r,"denied",json_object_new_boolean(1));
-        return r;
+        return denied_result(a,tr("用户拒绝写入，不要绕过。"));
     }
     size_t latest_len=0;
     char *latest=read_bytes(full,byte_limit,&latest_len);
@@ -568,7 +699,7 @@ static J *file_write(App *a,J *args,const std::string *edit_diff=nullptr,size_t 
     free(latest);
     if(!unchanged){
         free(old);
-        return err(tr("确认期间文件已变化，未写入。"));
+        return write_conflict(tr("确认期间文件已变化，未写入。"),content);
     }
     char backup[PATH_MAX]="";
     if(exists){
@@ -581,7 +712,7 @@ static J *file_write(App *a,J *args,const std::string *edit_diff=nullptr,size_t 
     }
     free(old);
     char parent[PATH_MAX];
-    strcpy(parent,full);
+    snprintf(parent,sizeof parent,"%s",full);
     char *slash=strrchr(parent,'/');
     if(slash&&slash!=parent)*slash=0;
     if(mkdirs(parent,0755)||atomic_file(full,content,n,mode))return err(tr("写入文件失败。"));
@@ -626,11 +757,6 @@ static J *file_edit(App *a,J *args){
     JsonPtr original(file_read_editable(a,sget(args,"path")));
     J *read=original.get();
     if(get(read,"error"))return original.release();
-    if(strcmp(sget(read,"sha256"),sget(args,"expected_sha256"))){
-        J *mismatch=err(tr("文件已变化，或修改前未读取，请重新读取文件。"));
-        put(mismatch,"current_sha256",str(sget(read,"sha256")));
-        return mismatch;
-    }
     const std::string_view content(sget(read,"content"));
     std::string before(before_raw),after(after_raw);
     auto matches=find_occurrences(content,before);
@@ -643,6 +769,16 @@ static J *file_edit(App *a,J *args){
             after=to_crlf(after);
             matches=std::move(crlf_matches);
         }
+    }
+    if(strcmp(sget(read,"sha256"),sget(args,"expected_sha256"))){
+        J *mismatch=err(tr("文件已变化，或修改前未读取，请重新读取文件。"));
+        if(matches.size()==1&&content.size()-before.size()+after.size()<=EDIT_FILE_LIMIT){
+            std::string intended(content);
+            intended.replace(matches.front(),before.size(),after);
+            attach_intended_digest(mismatch,intended);
+        }
+        put(mismatch,"current_sha256",str(sget(read,"sha256")));
+        return mismatch;
     }
     if(matches.size()!=1){
         J *failure=err(tr("old_text 必须在文件中精确匹配一次；请加入相邻上下文后重试。"));
@@ -1137,15 +1273,14 @@ J *tool_call(App *a,const char *name,J *args){
         }
         const char *cmd=sget(args,"command");
         const bool background=bget(args,"background");
-        if(a->plan_mode&&!safe_readonly_command(cmd))
+        const bool readonly=safe_readonly_command(cmd,a->root);
+        if(a->plan_mode&&!readonly)
             return err(tr("计划模式只允许只读命令；请把需要执行的命令写进计划，批准后再运行。"));
         std::string hook_err;
         if(!run_pre_shell_hook(*a,cmd,hook_err))return err(hook_err.c_str());
-        const bool auto_safe=(a->auto_edit&&safe_readonly_command(cmd))||command_allowed_in_session(*a,cmd)||(a->plan_mode&&safe_readonly_command(cmd));
+        const bool auto_safe=((a->auto_edit||a->plan_mode)&&readonly)||command_allowed_in_session(*a,cmd);
         if(!auto_safe&&!approve(a,cmd,Operation::Shell,tr("执行命令"))){
-            J *r=err(tr("用户拒绝执行，不要绕过。"));
-            put(r,"denied",json_object_new_boolean(1));
-            return r;
+            return denied_result(a,tr("用户拒绝执行，不要绕过。"));
         }
         if(background)return start_background_command(a,cmd);
         return run_command(a,cmd,timeout_ms);
@@ -1153,9 +1288,7 @@ J *tool_call(App *a,const char *name,J *args){
     if(!strcmp(name,"desktop_snapshot"))return desktop_snapshot(a,sget(args,"app"),sget(args,"filter"));
     if(!strcmp(name,"desktop_screenshot"))return tool_desktop_screenshot(a,args);
     if(!approve(a,json_object_to_json_string_ext(args,JSON_C_TO_STRING_PLAIN),Operation::Other,tr("操作桌面"))){
-        J *r=err(tr("用户拒绝桌面操作，不要绕过。"));
-        put(r,"denied",json_object_new_boolean(1));
-        return r;
+        return denied_result(a,tr("用户拒绝桌面操作，不要绕过。"));
     }
     return desktop_act(a,sget(args,"ref"),!strcmp(name,"desktop_action")?sget(args,"action"):NULL,!strcmp(name,"desktop_set_text")?sget(args,"text"):NULL);
 }

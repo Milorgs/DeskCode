@@ -1,4 +1,6 @@
 #include "desk.hpp"
+#include <algorithm>
+#include <map>
 #include <mutex>
 #include <set>
 #include "tasks.hpp"
@@ -16,17 +18,25 @@ struct Buffer {
 // Incremental reader for server-sent events. Both protocols are reduced to the
 // same three outputs (text, tool calls, stop reason), so the existing response
 // validation can run unchanged on the assembled result.
+// One Anthropic content block as it streamed in. Thinking blocks keep their
+// signature: the API needs them back unchanged when the turn continues.
+struct StreamBlock {
+    std::string type,text,signature,data;
+    size_t tool=SIZE_MAX;
+};
 struct StreamState {
     std::string raw;
     std::string pending;
     std::string event_data;
     std::string text;
     std::vector<std::string> ids,names,args;
+    std::vector<StreamBlock> blocks;
+    std::map<int,size_t> block_at;
     std::string stop_reason;
     std::string usage;
     CURL *http=nullptr;
     bool native=false, events=false, complete=false, invalid=false, oversized=false;
-    std::function<void(const std::string &)> delta;
+    std::function<void(const std::string &)> delta,reasoning;
 };
 // Anthropic sends input tokens in message_start and output tokens in
 // message_delta; keep both instead of letting the later event replace the first.
@@ -49,19 +59,40 @@ static void stream_event(StreamState *st,const char *json){
     if(!strcmp(type,"error")){st->invalid=true;return;}
     if(!strcmp(type,"content_block_start")){
         J *block=get(o,"content_block");
-        if(!strcmp(sget(block,"type"),"tool_use")){
+        const std::string_view kind=sget(block,"type");
+        StreamBlock entry;
+        entry.type=kind;
+        if(kind=="tool_use"){
             st->ids.push_back(sget(block,"id"));
             st->names.push_back(sget(block,"name"));
             st->args.emplace_back();
-        }
+            entry.tool=st->args.size()-1;
+        }else if(kind=="text")entry.text=sget(block,"text");
+        else if(kind=="thinking"){entry.text=sget(block,"thinking");entry.signature=sget(block,"signature");}
+        else if(kind=="redacted_thinking")entry.data=sget(block,"data");
+        else return;
+        if(st->blocks.size()>=256){st->invalid=true;return;}
+        st->block_at[iget(o,"index",static_cast<int>(st->blocks.size()))]=st->blocks.size();
+        st->blocks.push_back(std::move(entry));
     }else if(!strcmp(type,"content_block_delta")){
         J *d=get(o,"delta");
+        auto found=st->block_at.find(iget(o,"index",-1));
+        StreamBlock *block=found==st->block_at.end()?nullptr:&st->blocks[found->second];
         const char *part=sget(d,"text");
         if(*part){
             st->text+=part;
+            if(block&&block->type=="text")block->text+=part;
             if(st->delta)st->delta(part);
         }
-        if(*sget(d,"partial_json")&&!st->args.empty())st->args.back()+=sget(d,"partial_json");
+        if(const char *thought=sget(d,"thinking");*thought){
+            if(block&&block->type=="thinking")block->text+=thought;
+            if(st->reasoning)st->reasoning(thought);
+        }
+        if(const char *signature=sget(d,"signature");*signature&&block&&block->type=="thinking")block->signature+=signature;
+        if(const char *partial=sget(d,"partial_json");*partial&&!st->args.empty()){
+            const size_t tool=block&&block->tool<st->args.size()?block->tool:st->args.size()-1;
+            st->args[tool]+=partial;
+        }
     }else if(!strcmp(type,"message_delta")){
         const char *stop=sget(get(o,"delta"),"stop_reason");
         if(*stop)st->stop_reason=stop;
@@ -76,6 +107,11 @@ static void stream_event(StreamState *st,const char *json){
             st->text+=part;
             if(st->delta)st->delta(part);
         }
+        // DeepSeek, Qwen, Kimi and others send reasoning_content; OpenRouter
+        // and some local servers send reasoning.
+        const char *thought=sget(d,"reasoning_content");
+        if(!*thought)thought=sget(d,"reasoning");
+        if(*thought&&st->reasoning)st->reasoning(thought);
         J *calls=get(d,"tool_calls");
         for(size_t i=0;i<alen(calls);i++){
             J *call=at(calls,i),*fn=get(call,"function");
@@ -174,6 +210,10 @@ J *api_request(App *a,J *c,const char *endpoint,J *payload,void *stream_void) tr
         HttpHeaders headers;
         headers.append(stream?"Accept: text/event-stream":"Accept: application/json");
         headers.append("Content-Type: application/json");
+        // libcurl otherwise sends "Expect: 100-continue" for bodies over 1 MB
+        // (long histories, screenshots) and waits up to a second for servers
+        // that never answer it, such as many local model servers and proxies.
+        headers.append("Expect:");
         headers.append(std::string(native?"x-api-key: ":"Authorization: Bearer ")+sget(c,"api_key"));
         if(native)headers.append(std::string("anthropic-version: ")+sget(c,"anthropic_version"));
         CurlRequest request(h);
@@ -553,6 +593,23 @@ std::string usage_cost_label(J *config,double cost){
     snprintf(number,sizeof number,cost<0.01?"%.4f":cost<1?"%.3f":"%.2f",cost);
     return "≈"+symbol+number;
 }
+// Member notes are user messages, so a request may hold several user
+// messages in a row; chat templates that insist on alternating roles get
+// them as one.
+static void merge_user_content(J *into,J *from){
+    J *left=get(into,"content"),*right=get(from,"content");
+    if(json_object_is_type(left,json_type_string)&&json_object_is_type(right,json_type_string)){
+        const std::string joined=std::string(json_object_get_string(left))+"\n\n"+json_object_get_string(right);
+        put(into,"content",str(joined.c_str()));
+        return;
+    }
+    J *parts=arr();
+    for(J *content:{left,right}){
+        if(json_object_is_type(content,json_type_array))for(size_t i=0;i<alen(content);i++)add(parts,copy(at(content,i)));
+        else if(json_object_is_type(content,json_type_string))add(parts,textblock(json_object_get_string(content)));
+    }
+    put(into,"content",parts);
+}
 J *api_complete(App *a,J *c,J *messages,J *tools){
     bool native=!strcmp(sget(c,"protocol"),"anthropic");
     static std::mutex rejected_mutex;
@@ -601,7 +658,12 @@ J *api_complete(App *a,J *c,J *messages,J *tools){
                 if(stripped)
                     put(clean,"content",str(json_object_to_json_string_ext(parsed.get(),JSON_C_TO_STRING_PLAIN)));
             }
-            add(wire,clean);
+            J *previous=alen(wire)?at(wire,alen(wire)-1):nullptr;
+            const bool note=*sget(at(messages,i),"_member")||(i>0&&*sget(at(messages,i-1),"_member"));
+            if(note&&previous&&!strcmp(sget(previous,"role"),"user")&&!strcmp(sget(clean,"role"),"user")){
+                merge_user_content(previous,clean);
+                json_object_put(clean);
+            }else add(wire,clean);
             const bool next_is_tool=(i+1<alen(messages))&&!strcmp(sget(at(messages,i+1),"role"),"tool");
             if(!next_is_tool&&!pending_tool_images.empty()){
                 J *vision_msg=obj(),*vblocks=arr();
@@ -629,6 +691,7 @@ J *api_complete(App *a,J *c,J *messages,J *tools){
         if(a->stream_text)a->stream_text(part);
         if(a->stream_observer){a->streamed_chunks++;a->stream_observer(part);}
     };
+    stream.reasoning=[a](const std::string &part){if(a->reasoning_observer)a->reasoning_observer(part);};
     put(body,"stream",json_object_new_boolean(1));
     // OpenAI only reports usage on a stream when asked. An endpoint and model
     // that reject the option get one plain retry and are not asked again in
@@ -655,6 +718,7 @@ J *api_complete(App *a,J *c,J *messages,J *tools){
             if(a->stream_text)a->stream_text(part);
             if(a->stream_observer){a->streamed_chunks++;a->stream_observer(part);}
         };
+        stream.reasoning=[a](const std::string &part){if(a->reasoning_observer)a->reasoning_observer(part);};
         a->error[0]=0;
         data=api_request(a,c,native?"/messages":"/chat/completions",body,&stream);
         if(data){
@@ -676,12 +740,25 @@ J *api_complete(App *a,J *c,J *messages,J *tools){
         J *usage=json_tokener_parse(stream.usage.c_str());
         put(data,"usage",usage?usage:obj());
         if(native){
+            // The blocks in the order they streamed, so thinking stays ahead
+            // of the tool calls it led to and goes back to the API unchanged.
             J *blocks=arr();
-            if(!stream.text.empty()){J *b=obj();put(b,"type",str("text"));put(b,"text",str(stream.text.c_str()));add(blocks,b);}
-            for(size_t i=0;i<stream.ids.size();i++){
-                J *b=obj();put(b,"type",str("tool_use"));put(b,"id",str(stream.ids[i].c_str()));put(b,"name",str(stream.names[i].c_str()));
-                J *input=stream.args[i].empty()?obj():parse_tool_arguments(stream.args[i].c_str());
-                put(b,"input",input);
+            auto text_block=[&](const std::string &text){J *b=obj();put(b,"type",str("text"));put(b,"text",str(text.c_str()));add(blocks,b);};
+            const bool text_blocks=std::any_of(stream.blocks.begin(),stream.blocks.end(),[](const StreamBlock &b){return b.type=="text"&&!b.text.empty();});
+            if(!text_blocks&&!stream.text.empty())text_block(stream.text);
+            for(const auto &block:stream.blocks){
+                if(block.type=="text"){if(!block.text.empty())text_block(block.text);continue;}
+                J *b=obj();
+                put(b,"type",str(block.type.c_str()));
+                if(block.type=="thinking"){
+                    put(b,"thinking",str(block.text.c_str()));
+                    put(b,"signature",str(block.signature.c_str()));
+                }else if(block.type=="redacted_thinking")put(b,"data",str(block.data.c_str()));
+                else{
+                    const size_t i=block.tool;
+                    put(b,"id",str(stream.ids[i].c_str()));put(b,"name",str(stream.names[i].c_str()));
+                    put(b,"input",stream.args[i].empty()?obj():parse_tool_arguments(stream.args[i].c_str()));
+                }
                 add(blocks,b);
             }
             put(data,"content",blocks);
@@ -709,6 +786,7 @@ J *api_complete(App *a,J *c,J *messages,J *tools){
         }
     }
     const TokenUsage used=usage_from_response(get(data,"usage"),native,c);
+    if(c==a->config)observe_prompt_tokens(*a,context_request_bytes(messages,tools),add_tokens(used.input,used.cache_read));
     a->turn_usage.add(used);
     a->session_usage.add(used);
     a->task_tokens=add_tokens(a->task_tokens,used.total());
@@ -745,8 +823,20 @@ J *api_models(App *a,J *c){
         out=NULL;
     }
     else for(size_t i=0;i<alen(entries)&&i<500;i++){
-        const char *id=sget(at(entries,i),"id");
-        if(*id)add(out,str(id));
+        J *entry=at(entries,i);
+        const char *id=sget(entry,"id");
+        if(!*id)continue;
+        J *model=obj();
+        put(model,"id",str(id));
+        for(const char *key:{"context_length","context_window"}){
+            J *value=get(entry,key);
+            if(!json_object_is_type(value,json_type_int))continue;
+            auto tokens=json_object_get_int64(value);
+            if(tokens<=0||tokens>INT_MAX)continue;
+            put(model,"reported_context_window",copy(value));
+            break;
+        }
+        add(out,model);
     }
     json_object_put(data);
     return out;

@@ -147,6 +147,21 @@ std::string ui_fit(std::string_view text,int margin){
     return ui_clip(text,std::max(24,columns-margin));
 }
 
+int ui_word_width(std::string_view text){
+    int cells=0;
+    for(size_t index=0;index<text.size();){
+        if(size_t skip=escape_length(text.substr(index))){index+=skip;continue;}
+        uint32_t code=0;
+        const size_t size=decode(text.substr(index),code);
+        if(!size||code==' '||code=='\t'||code<32||code==127)break;
+        const int advance=cell_width(code);
+        if(advance>1)break;
+        cells+=advance;
+        index+=size;
+    }
+    return cells;
+}
+
 std::vector<std::string> ui_wrap(std::string_view text,int width){
     std::vector<std::string> lines;
     if(width<=0){lines.emplace_back(text);return lines;}
@@ -158,6 +173,8 @@ std::vector<std::string> ui_wrap(std::string_view text,int width){
     // Spaces stay verbatim so indented bodies survive ui_box untouched; only
     // spaces that would open a wrapped line are dropped.
     bool wrapped=false;
+    // Inside a run of narrow characters, which wraps as one word.
+    bool in_word=false;
     auto flush=[&]{
         if(!active.empty())current+="\033[0m";
         lines.push_back(current);
@@ -180,6 +197,7 @@ std::vector<std::string> ui_wrap(std::string_view text,int width){
         size_t size=decode(text.substr(index),code);
         if(!size)size=1;
         if(code==' '||code=='\t'){
+            in_word=false;
             if(wrapped&&cells==0){index+=size;continue;}
             if(cells+1>width){flush();index+=size;continue;}
             current+=' ';
@@ -188,6 +206,14 @@ std::vector<std::string> ui_wrap(std::string_view text,int width){
             continue;
         }
         int advance=cell_width(code);
+        // A word that does not fit moves to the next line whole; one longer
+        // than a full line still breaks between characters.
+        if(advance==1&&!in_word&&cells>0){
+            const int word=ui_word_width(text.substr(index));
+            if(cells+word>width&&word<=width)flush();
+        }
+        if(advance==1)in_word=true;
+        else if(advance>1)in_word=false;
         if(cells+advance>width)flush();
         current.append(text.substr(index,size));
         cells+=advance;

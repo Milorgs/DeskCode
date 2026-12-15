@@ -63,23 +63,6 @@ std::string base64_encode(const void *data,size_t len){
     return out;
 }
 
-#if defined(_WIN32) || defined(__APPLE__)
-std::string base64_decode(std::string_view encoded){
-    std::string clean;
-    clean.reserve(encoded.size());
-    for(char c:encoded)if(!std::isspace(static_cast<unsigned char>(c)))clean+=c;
-    if(clean.empty()||clean.size()%4!=0)return {};
-    std::string out((clean.size()/4)*3,'\0');
-    int decoded=EVP_DecodeBlock(reinterpret_cast<unsigned char *>(out.data()),
-                                reinterpret_cast<const unsigned char *>(clean.data()),
-                                static_cast<int>(clean.size()));
-    if(decoded<0)return {};
-    size_t pad=(clean.ends_with("==")?2:clean.ends_with("=")?1:0);
-    if(static_cast<size_t>(decoded)<pad)return {};
-    out.resize(static_cast<size_t>(decoded)-pad);
-    return out;
-}
-#endif
 #ifndef _WIN32
 std::string run_clipboard_tool(const char *const argv[],bool &tool_present){
     int pipefd[2];
@@ -554,6 +537,22 @@ void scan_file_symbols(std::string_view rel_path,std::string_view content,Lang l
 }
 } // namespace
 
+std::string base64_decode(std::string_view encoded){
+    std::string clean;
+    clean.reserve(encoded.size());
+    for(char c:encoded)if(!std::isspace(static_cast<unsigned char>(c)))clean+=c;
+    if(clean.empty()||clean.size()%4!=0)return {};
+    std::string out((clean.size()/4)*3,'\0');
+    int decoded=EVP_DecodeBlock(reinterpret_cast<unsigned char *>(out.data()),
+                                reinterpret_cast<const unsigned char *>(clean.data()),
+                                static_cast<int>(clean.size()));
+    if(decoded<0)return {};
+    size_t pad=(clean.ends_with("==")?2:clean.ends_with("=")?1:0);
+    if(static_cast<size_t>(decoded)<pad)return {};
+    out.resize(static_cast<size_t>(decoded)-pad);
+    return out;
+}
+
 void expand_draft_input(std::string &text,ChatDraft &draft){
     if(draft.newline_inserted){
         const std::string_view glyph="\xE2\x86\xB5";
@@ -741,6 +740,15 @@ std::string capture_clipboard_image(App &app){
     if(!kind.mime||raw.size()>MAX_IMAGE_BYTES){
         seterr(&app,tool_present?tr("剪贴板中没有可用的图片（支持 PNG/JPEG/WebP/GIF，最大 5 MB）。")
                                 :tr("剪贴板中没有可用的图片，或未安装 wl-paste / xclip。"));
+        return {};
+    }
+    return stage_image(app,raw);
+}
+
+std::string stage_image(App &app,std::string_view raw){
+    auto kind=detect_image(reinterpret_cast<const unsigned char *>(raw.data()),raw.size());
+    if(!kind.mime||raw.size()>MAX_IMAGE_BYTES){
+        seterr(&app,tr("图片格式不受支持或超过 5 MB（支持 PNG/JPEG/WebP/GIF）。"));
         return {};
     }
     std::string dir=std::string(app.root)+"/.desk-agent/clipboard";
