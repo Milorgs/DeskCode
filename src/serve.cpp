@@ -337,6 +337,14 @@ struct WorkerCommand {
     // Prompt: the request (with attachment tokens) and display, the words
     // the user typed; Rewind: the turn; Model: the profile name.
     std::string text,display,turn_id;
+    // Prompt: what the members named in it review ("git", "session" or a
+    // turn), and how many times a review has already sent DeskCode back.
+    std::string review;
+    int fix_round=0;
+    // Prompt: a question for several AIs to discuss, who sits at the table
+    // (member ids, MAIN_SEAT for DeskCode) and for how many rounds.
+    int discuss=0;
+    std::vector<std::string> seats;
     bool files=false;
     std::shared_ptr<CommandResult> result;
 };
@@ -347,6 +355,11 @@ constexpr size_t EVENT_LOG_BYTES=16*1024*1024;
 constexpr size_t SUBSCRIBER_BYTES=32*1024*1024;
 constexpr size_t SUBAGENT_LIMIT=32;
 constexpr size_t MEMBER_LIMIT=8;
+// A review sends DeskCode back at most this many times on its own.
+constexpr int FIX_ROUNDS=2;
+constexpr int DISCUSSION_ROUNDS=3;
+constexpr size_t TURN_DIFF_BYTES=24000;
+constexpr size_t REVIEW_DIFF_BYTES=48000;
 
 struct SharedSession {
     std::string id;
@@ -399,6 +412,8 @@ struct SharedSession {
     std::string speaker;
     std::deque<std::string> round_queue;
     std::atomic<bool> member_cancel{false};
+    // While several speak at once: what stops each of them.
+    std::map<std::string,std::shared_ptr<std::atomic<bool>>> seat_cancel;
 };
 
 void apply_mode_str(App &a,const std::string &mode){
@@ -466,6 +481,30 @@ void broadcast_update(SharedSession &sess,J *update){
 void push_transcript(SharedSession &s,J *entry){
     s.transcript.emplace_back(entry);
     if(s.transcript.size()>TRANSCRIPT_LIMIT)s.transcript.erase(s.transcript.begin());
+}
+J *transcript_entry(const char *role,const std::string &text);
+void emit_meta(SharedSession &s);
+
+// Mutex held: a request joins the queue and every client sees it.
+// attachments is what the user attached, as shown in the conversation.
+void enqueue_prompt(SharedSession &s,WorkerCommand command,J *attachments,bool first){
+    J *entry=transcript_entry("user",command.display);
+    put(entry,"turn_id",str(command.turn_id.c_str()));
+    JsonPtr event(obj());
+    put(event.get(),"session_id",str(s.id.c_str()));
+    put(event.get(),"text",str(command.display.c_str()));
+    put(event.get(),"turn_id",str(command.turn_id.c_str()));
+    for(J *target:{entry,event.get()}){
+        if(alen(attachments))put(target,"attachments",copy(attachments));
+        // Sent by a review rather than typed: which time it is.
+        if(command.fix_round)put(target,"fix_round",json_object_new_int(command.fix_round));
+    }
+    push_transcript(s,entry);
+    if(first)s.queue.push_front(std::move(command));
+    else s.queue.push_back(std::move(command));
+    broadcast_sse(s,"user_message",event.get());
+    emit_meta(s);
+    s.cv.notify_all();
 }
 J *transcript_entry(const char *role,const std::string &text){
     J *entry=obj();
@@ -682,6 +721,14 @@ J *provider_json(const char *name,J *entry,const std::string &active){
     return item;
 }
 
+// Who speaks after DeskCode, and what they are asked.
+struct MemberRound {
+    std::vector<std::string> speakers;  // member ids, in order
+    std::string turn_id,diff;
+    bool named=false;                   // the user named them
+    bool review=false;                  // the user asked them to review diff
+};
+
 struct ServeState {
     App &base;
     std::string token;
@@ -710,7 +757,9 @@ struct ServeState {
     std::shared_ptr<SharedSession> create_session(J *request,std::string &error,int &status);
     void install_hooks(const std::shared_ptr<SharedSession> &s);
     void run_prompt(SharedSession &s,WorkerCommand &command);
-    void run_member_round(SharedSession &s,const std::vector<std::string> &speakers,const std::string &turn_id,bool named);
+    std::vector<std::string> run_member_round(SharedSession &s,const MemberRound &round);
+    int run_discussion(SharedSession &s,const WorkerCommand &command);
+    JsonPtr member_config(App &app,const MemberDef &member,std::string &error);
     void run_command(SharedSession &s,WorkerCommand &command);
     void stop_session(const std::shared_ptr<SharedSession> &s);
 
@@ -1027,6 +1076,9 @@ void ServeState::install_hooks(const std::shared_ptr<SharedSession> &s){
     };
 }
 
+std::string turns_diff(const std::string &root,const std::vector<std::string> &turns,size_t limit);
+std::string review_diff(const std::string &root,const std::string &scope,const std::vector<std::string> &turns);
+
 void ServeState::run_prompt(SharedSession &s,WorkerCommand &command){
     App &app=*s.app;
     // "/name args" runs a custom command, skill or MCP prompt, as typed in
@@ -1060,7 +1112,7 @@ void ServeState::run_prompt(SharedSession &s,WorkerCommand &command){
     // @DeskCode is named.
     const Mentions named=parse_mentions(command.display,members);
     int rc=0;
-    if(named.members.empty()||named.main){
+    if(!command.discuss&&(named.members.empty()||named.main)){
         app.next_turn_id=command.turn_id;
         rc=run_task(&app,task.c_str());
         s.tools->clear();
@@ -1076,16 +1128,27 @@ void ServeState::run_prompt(SharedSession &s,WorkerCommand &command){
         add(app.messages,request);
         history_checkpoint(app,start);
         app.state="本轮结束";
+        if(command.discuss)rc=run_discussion(s,command);
     }
-    if(rc==0&&!s.turn_cancelled.load(std::memory_order_relaxed)){
+    std::vector<std::string> sent_back;
+    if(!command.discuss&&rc==0&&!s.turn_cancelled.load(std::memory_order_relaxed)){
         // Then the members named, or else those that joined the discussion,
         // as the switches stand now: one turned off meanwhile stays quiet.
-        std::vector<std::string> speakers=named.members;
-        if(speakers.empty()){
+        MemberRound round;
+        round.speakers=named.members;
+        round.turn_id=command.turn_id;
+        round.named=!named.members.empty();
+        round.review=round.named&&!command.review.empty();
+        std::string workspace;
+        std::vector<std::string> turns;
+        {std::lock_guard lock(s.mutex);workspace=s.workspace;turns=s.turn_ids;}
+        round.diff=round.review?review_diff(workspace,command.review,turns):turns_diff(workspace,{command.turn_id},TURN_DIFF_BYTES);
+        if(round.speakers.empty()){
             std::lock_guard lock(s.mutex);
-            for(const auto &member:s.members)if(member.join)speakers.push_back(member.id);
+            // A reviewer stays quiet about a turn that changed nothing.
+            for(const auto &member:s.members)if(member.join&&(!member.review||!round.diff.empty()))round.speakers.push_back(member.id);
         }
-        if(!speakers.empty())run_member_round(s,speakers,command.turn_id,!named.members.empty());
+        if(!round.speakers.empty())sent_back=run_member_round(s,round);
     }
     // MCP servers start with the first request; publish what they offer.
     JsonPtr servers(arr());
@@ -1113,33 +1176,316 @@ void ServeState::run_prompt(SharedSession &s,WorkerCommand &command){
     put(done_ev.get(),"state",str(app.state));
     put(done_ev.get(),"tokens",json_object_new_int64(static_cast<int64_t>(app.task_tokens)));
     if(rc!=0&&*app.error)put(done_ev.get(),"error",str(app.error));
+    // A review that asks for changes can send DeskCode back by itself, a
+    // bounded number of times; what the user queued meanwhile comes after.
+    const bool fixing=!sent_back.empty()&&command.fix_round<FIX_ROUNDS&&!was_cancelled&&!s.stop_worker;
+    if(fixing)put(done_ev.get(),"fix_round",json_object_new_int(command.fix_round+1));
     broadcast_sse(s,"turn_done",done_ev.get());
     emit_meta(s);
+    if(fixing){
+        std::string names;
+        for(const auto &name:sent_back)names+=strcmp(language_code(),"en")?"「"+name+"」":(names.empty()?"":", ")+name;
+        std::vector<char> line(names.size()+256);
+        snprintf(line.data(),line.size(),tr("请按%s的审核意见修改。"),names.c_str());
+        char turn[33];
+        id_string(turn);
+        WorkerCommand next;
+        next.text=next.display=line.data();
+        next.turn_id=turn;
+        next.fix_round=command.fix_round+1;
+        enqueue_prompt(s,std::move(next),nullptr,true);
+        return;
+    }
     notify_user_event(app,rc==0?tr("DeskCode 任务已完成"):tr("DeskCode 任务未完成"),command.display.c_str());
 }
-
-std::string turn_diff(const std::string &root,const std::string &turn_id);
 
 // Worker thread: members speak one after another. Each reads the whole
 // conversation (members before it included) and, as a reviewer, what
 // DeskCode changed this turn. A reply that names another member brings it in
 // once per round, so members cannot keep calling each other.
-void ServeState::run_member_round(SharedSession &s,const std::vector<std::string> &speakers,const std::string &turn_id,bool named){
+// Worker thread: the model a member speaks with, or why it has none.
+JsonPtr ServeState::member_config(App &app,const MemberDef &member,std::string &error){
+    JsonPtr store=store_now();
+    J *entry=get(get(store.get(),"profiles"),member.profile.c_str());
+    // The session's own model works even when it came from the environment
+    // rather than a saved configuration.
+    JsonPtr config(member.id==MAIN_SEAT?copy(app.config):entry?copy(entry):member.profile==sget(app.config,"profile")?copy(app.config):nullptr);
+    App probe{};
+    if(!config)error=tr("这位成员用的模型配置已不存在，请在成员设置里换一个。");
+    else if(config_valid(&probe,config.get()))error=probe.error;
+    return config;
+}
+
+// Worker thread: those at the table answer the user's question at the same
+// time, each with its own model, then answer each other, and DeskCode closes
+// with a conclusion. Nobody changes anything. The whole discussion is one
+// entry of the transcript, filled in as it goes; "discussion" events carry
+// each step.
+int ServeState::run_discussion(SharedSession &s,const WorkerCommand &command){
+    App &app=*s.app;
+    struct Seat {
+        MemberDef member;
+        JsonPtr config;
+        std::string error;
+        std::shared_ptr<std::atomic<bool>> cancel=std::make_shared<std::atomic<bool>>(false);
+    };
+    MemberDef chair;
+    chair.id=MAIN_SEAT;
+    chair.name="DeskCode";
+    chair.profile=sget(app.config,"profile");
+    std::vector<MemberDef> roster;
+    {
+        std::lock_guard lock(s.mutex);
+        for(const auto &id:command.seats){
+            if(id==MAIN_SEAT)roster.push_back(chair);
+            else for(const auto &member:s.members)if(member.id==id)roster.push_back(member);
+        }
+    }
+    std::vector<Seat> seats;
+    for(const auto &member:roster){
+        Seat seat;
+        seat.member=member;
+        seat.config=member_config(app,member,seat.error);
+        seats.push_back(std::move(seat));
+    }
+    JsonPtr record(obj());
+    put(record.get(),"role",str("discussion"));
+    put(record.get(),"turn_id",str(command.turn_id.c_str()));
+    put(record.get(),"rounds",json_object_new_int(command.discuss));
+    J *listed=arr(),*statements=arr();
+    for(const auto &seat:seats){
+        J *item=obj();
+        put(item,"id",str(seat.member.id.c_str()));
+        put(item,"name",str(seat.member.name.c_str()));
+        put(item,"model",str(sget(seat.config.get(),"model")));
+        add(listed,item);
+    }
+    put(record.get(),"members",listed);
+    put(record.get(),"statements",statements);
+    put(record.get(),"conclusion",str(""));
+    put(record.get(),"status",str("running"));
+    // Mutex held.
+    auto emit=[&](const char *type,J *fields){
+        JsonPtr event(fields?fields:obj());
+        put(event.get(),"session_id",str(s.id.c_str()));
+        put(event.get(),"turn_id",str(command.turn_id.c_str()));
+        put(event.get(),"type",str(type));
+        broadcast_sse(s,"discussion",event.get());
+    };
+    auto about=[&](const Seat &seat,int round){
+        J *fields=obj();
+        put(fields,"round",json_object_new_int(round));
+        put(fields,"member_id",str(seat.member.id.c_str()));
+        return fields;
+    };
+    {
+        std::lock_guard lock(s.mutex);
+        push_transcript(s,json_object_get(record.get()));
+        for(const auto &seat:seats)s.seat_cancel[seat.member.id]=seat.cancel;
+        app.state="成员发言中";
+        s.state=app.state;
+        J *start=obj();
+        put(start,"rounds",json_object_new_int(command.discuss));
+        put(start,"members",copy(listed));
+        emit("start",start);
+        emit_meta(s);
+    }
+    size_t spoken=0;
+    std::string first_error;
+    for(int round=1;round<=command.discuss;round++){
+        const size_t notes_start=alen(app.messages);
+        const size_t count=seats.size();
+        std::vector<J *> entries(count);
+        std::vector<std::string> texts(count);
+        std::vector<MemberHooks> hooks(count);
+        std::vector<MemberTurn> turns(count);
+        std::vector<std::unique_ptr<MemberRun>> runs(count);
+        std::vector<MemberReply> replies(count);
+        {
+            std::lock_guard lock(s.mutex);
+            if(app_cancelled(app))break;
+            for(size_t i=0;i<count;i++){
+                seats[i].cancel->store(false,std::memory_order_relaxed);
+                J *entry=about(seats[i],round);
+                put(entry,"name",str(seats[i].member.name.c_str()));
+                put(entry,"text",str(""));
+                put(entry,"status",str("speaking"));
+                add(statements,entry);
+                entries[i]=entry;
+            }
+            J *fields=obj();
+            put(fields,"round",json_object_new_int(round));
+            emit("round",fields);
+        }
+        char reason[1024];
+        if(round==1)snprintf(reason,sizeof reason,"%s",tr("讨论开始。请独立给出你的看法：先说结论，再说理由和最担心的风险，尽量简短。其他成员正在同时发言，你现在看不到他们的内容。"));
+        else snprintf(reason,sizeof reason,tr("讨论进入第 %d 轮。其他成员之前的发言都在上面。请直接回应他们：同意什么、不同意什么、为什么；看法有变化就明说。不要重复说过的内容，尽量简短。"),round);
+        // Everything that reads the conversation happens here, before the
+        // threads start; they touch only their own App.
+        for(size_t i=0;i<count;i++){
+            if(!seats[i].error.empty())continue;
+            hooks[i].text=[&,i,round](const std::string &chunk){
+                if(chunk.empty())return;
+                std::lock_guard lock(s.mutex);
+                texts[i]+=chunk;
+                put(entries[i],"text",str(texts[i].c_str()));
+                J *fields=about(seats[i],round);
+                put(fields,"text",json_object_new_string_len(chunk.data(),static_cast<int>(chunk.size())));
+                emit("text",fields);
+            };
+            hooks[i].tool_start=[&,i,round](const char *,const char *name,J *args){
+                const std::string title=session_events::tool_title(name,args);
+                std::lock_guard lock(s.mutex);
+                // What it said on the way to a tool is not its answer.
+                texts[i].clear();
+                put(entries[i],"text",str(""));
+                put(entries[i],"activity",str(title.c_str()));
+                J *fields=about(seats[i],round);
+                put(fields,"activity",str(title.c_str()));
+                emit("activity",fields);
+            };
+            turns[i].member=seats[i].member;
+            turns[i].config=seats[i].config.get();
+            turns[i].roster=roster;
+            turns[i].reason=reason;
+            turns[i].discuss=true;
+            turns[i].hooks=&hooks[i];
+            runs[i]=std::make_unique<MemberRun>(app,turns[i],seats[i].cancel.get());
+        }
+        auto speak=[&](size_t i){
+            MemberReply reply;
+            if(!runs[i])reply.error=seats[i].error;
+            else try{reply=runs[i]->run();}catch(const std::exception &e){reply.error=e.what();}
+            std::lock_guard lock(s.mutex);
+            const char *status=reply.ok?"done":reply.cancelled?"skipped":"failed";
+            put(entries[i],"status",str(status));
+            if(reply.ok)put(entries[i],"text",str(reply.text.c_str()));
+            json_object_object_del(entries[i],"activity");
+            J *fields=about(seats[i],round);
+            put(fields,"status",str(status));
+            if(reply.ok)put(fields,"text",str(reply.text.c_str()));
+            if(!reply.ok&&!reply.cancelled){
+                put(entries[i],"error",str(reply.error.c_str()));
+                put(fields,"error",str(reply.error.c_str()));
+                if(first_error.empty())first_error=reply.error;
+            }
+            emit("done",fields);
+            replies[i]=std::move(reply);
+        };
+        std::vector<std::thread> threads;
+        for(size_t i=0;i<count;i++){
+            try{threads.emplace_back(speak,i);}
+            catch(const std::system_error &){speak(i);}
+        }
+        for(auto &thread:threads)thread.join();
+        {
+            std::lock_guard lock(s.mutex);
+            for(size_t i=0;i<count;i++){
+                if(seats[i].member.id==MAIN_SEAT){
+                    app.turn_usage.add(replies[i].usage);
+                    app.session_usage.add(replies[i].usage);
+                    app.task_tokens+=replies[i].usage.total();
+                }else{
+                    TokenUsage &spent=s.member_usage[seats[i].member.id];
+                    spent.add(replies[i].usage);
+                    if(seats[i].config&&spent.priced)s.member_cost[seats[i].member.id]=usage_cost_label(seats[i].config.get(),spent.cost);
+                }
+            }
+            publish_progress(s);
+            emit_meta(s);
+        }
+        for(size_t i=0;i<count;i++)if(replies[i].ok){
+            add(app.messages,discussion_note(seats[i].member,replies[i],round));
+            spoken++;
+        }
+        if(alen(app.messages)>notes_start)history_checkpoint(app,notes_start);
+        if(!spoken)break;
+    }
+    int rc=0;
+    if(!app_cancelled(app)&&!spoken){
+        seterr(&app,first_error.empty()?tr("没有人给出发言，讨论结束。"):first_error.c_str());
+        rc=1;
+    }else if(!app_cancelled(app)){
+        MemberDef speaker=chair;
+        speaker.permission="chat";
+        std::string text;
+        MemberHooks hooks;
+        hooks.text=[&](const std::string &chunk){
+            if(chunk.empty())return;
+            std::lock_guard lock(s.mutex);
+            text+=chunk;
+            put(record.get(),"conclusion",str(text.c_str()));
+            J *fields=obj();
+            put(fields,"text",json_object_new_string_len(chunk.data(),static_cast<int>(chunk.size())));
+            emit("conclusion",fields);
+        };
+        MemberTurn turn;
+        turn.member=speaker;
+        turn.config=app.config;
+        turn.roster=roster;
+        turn.reason=tr("请你收尾这次讨论。按这个结构回答，每部分用 Markdown 三级标题：「结论」用一两句话；「共识」；「分歧」，没有就写没有；「下一步」按顺序列出要做的事。不要逐条复述每个人的发言，也不要现在动手。");
+        turn.discuss=true;
+        turn.hooks=&hooks;
+        s.member_cancel.store(false,std::memory_order_relaxed);
+        {
+            std::lock_guard lock(s.mutex);
+            if(app_cancelled(app))s.member_cancel.store(true,std::memory_order_relaxed);
+            emit("concluding",nullptr);
+        }
+        const MemberReply reply=run_member_turn(app,turn,&s.member_cancel);
+        app.turn_usage.add(reply.usage);
+        app.session_usage.add(reply.usage);
+        app.task_tokens+=reply.usage.total();
+        if(reply.ok){
+            const size_t start=alen(app.messages);
+            J *said=obj();
+            put(said,"role",str("assistant"));
+            put(said,"content",str(reply.text.c_str()));
+            put(said,"_conclusion",json_object_new_boolean(1));
+            add(app.messages,said);
+            history_checkpoint(app,start);
+            std::lock_guard lock(s.mutex);
+            put(record.get(),"conclusion",str(reply.text.c_str()));
+        }else if(!reply.cancelled){
+            seterr(&app,reply.error.c_str());
+            rc=1;
+        }
+    }
+    {
+        std::lock_guard lock(s.mutex);
+        s.seat_cancel.clear();
+        const bool stopped=app_cancelled(app)||s.member_cancel.load(std::memory_order_relaxed);
+        const char *status=stopped?"cancelled":rc?"failed":"done";
+        put(record.get(),"status",str(status));
+        J *fields=obj();
+        put(fields,"status",str(status));
+        put(fields,"conclusion",str(sget(record.get(),"conclusion")));
+        emit("end",fields);
+        // Other threads copy the transcript under this lock.
+        record.reset();
+        app.state=app_cancelled(app)?"已取消":"本轮结束";
+        s.member_cancel.store(false,std::memory_order_relaxed);
+        publish_progress(s);
+        emit_meta(s);
+    }
+    return rc;
+}
+
+// Returns the reviewers that asked for changes and may send DeskCode back.
+std::vector<std::string> ServeState::run_member_round(SharedSession &s,const MemberRound &round){
     App &app=*s.app;
     const size_t notes_start=alen(app.messages);
+    std::vector<std::string> sent_back;
     std::map<std::string,std::string> reasons;
     // Members asked by name speak whatever their switch says.
     std::set<std::string> asked;
-    for(const auto &id:speakers){
-        reasons[id]=named?tr("用户点名请你回答。"):tr("你开启了加入讨论：请就本轮内容发表意见；没有需要补充的，就简短说明。");
-        if(named)asked.insert(id);
+    for(const auto &id:round.speakers){
+        reasons[id]=round.review?tr("请审核上面列出的改动。"):round.named?tr("用户点名请你回答。"):tr("你开启了加入讨论：请就本轮内容发表意见；没有需要补充的，就简短说明。");
+        if(round.named)asked.insert(id);
     }
-    std::string workspace;
-    {std::lock_guard lock(s.mutex);workspace=s.workspace;}
-    const std::string diff=turn_diff(workspace,turn_id);
     {
         std::lock_guard lock(s.mutex);
-        s.round_queue.assign(speakers.begin(),speakers.end());
+        s.round_queue.assign(round.speakers.begin(),round.speakers.end());
         app.state="成员发言中";
         emit_meta(s);
     }
@@ -1165,22 +1511,17 @@ void ServeState::run_member_round(SharedSession &s,const std::vector<std::string
         }
         if(!found)continue;
         MemberReply reply;
-        JsonPtr store=store_now();
-        J *entry=get(get(store.get(),"profiles"),member.profile.c_str());
-        App probe{};
-        // The session's own model works even when it came from the
-        // environment rather than a saved configuration.
-        JsonPtr config(entry?copy(entry):member.profile==sget(app.config,"profile")?copy(app.config):nullptr);
-        if(!config)reply.error=tr("这位成员用的模型配置已不存在，请在成员设置里换一个。");
-        else if(config_valid(&probe,config.get()))reply.error=probe.error;
-        else{
+        const JsonPtr config=member_config(app,member,reply.error);
+        if(reply.error.empty()){
             MemberTurn turn;
             turn.member=member;
             turn.config=config.get();
             turn.roster=roster;
-            turn.diff=diff;
-            turn.reason=reasons.count(member.id)?reasons[member.id]:tr("请发言。");
-            reply=run_member_turn(app,turn,&s.member_cancel);
+            turn.diff=round.diff;
+            turn.review=round.review||(member.review&&!asked.contains(member.id)&&!round.diff.empty());
+            turn.reason=turn.review&&!round.review?tr("请审核 DeskCode 本轮的改动。"):reasons.count(member.id)?reasons[member.id]:tr("请发言。");
+            if(round.review&&round.diff.empty())reply.error=tr("没有可以审核的改动。");
+            else reply=run_member_turn(app,turn,&s.member_cancel);
         }
         s.tools->clear();
         {
@@ -1194,20 +1535,23 @@ void ServeState::run_member_round(SharedSession &s,const std::vector<std::string
                 J *said=transcript_entry("assistant",reply.text);
                 put(said,"author",str(member.id.c_str()));
                 put(said,"author_name",str(member.name.c_str()));
+                if(!reply.verdict.empty())put(said,"verdict",str(reply.verdict.c_str()));
                 push_transcript(s,said);
             }
             JsonPtr ev(obj());
             put(ev.get(),"session_id",str(s.id.c_str()));
-            put(ev.get(),"turn_id",str(turn_id.c_str()));
+            put(ev.get(),"turn_id",str(round.turn_id.c_str()));
             put(ev.get(),"member_id",str(member.id.c_str()));
             put(ev.get(),"name",str(member.name.c_str()));
             put(ev.get(),"status",str(reply.ok?"done":reply.cancelled?"skipped":"failed"));
             if(!reply.ok&&!reply.cancelled)put(ev.get(),"error",str(reply.error.c_str()));
+            if(!reply.verdict.empty())put(ev.get(),"verdict",str(reply.verdict.c_str()));
             broadcast_sse(s,"member_turn",ev.get());
             emit_meta(s);
         }
         if(!reply.ok)continue;
         add(app.messages,member_note(member,reply));
+        if(reply.verdict=="changes"&&member.autofix)sent_back.push_back(member.name);
         if(followed)continue;
         const Mentions in_reply=parse_mentions(reply.text,roster);
         std::lock_guard lock(s.mutex);
@@ -1231,6 +1575,7 @@ void ServeState::run_member_round(SharedSession &s,const std::vector<std::string
         emit_meta(s);
     }
     if(alen(app.messages)>notes_start)history_checkpoint(app,notes_start);
+    return sent_back;
 }
 
 void ServeState::run_command(SharedSession &s,WorkerCommand &command){
@@ -1332,6 +1677,9 @@ void ServeState::stop_session(const std::shared_ptr<SharedSession> &s){
         std::lock_guard lock(s->mutex);
         s->stop_worker=true;
         s->pending_decision=0;
+        // Whoever is speaking stops too, so closing does not wait for them.
+        s->member_cancel.store(true,std::memory_order_relaxed);
+        for(auto &seat:s->seat_cancel)seat.second->store(true,std::memory_order_relaxed);
         for(auto &command:s->queue)if(command.result){
             command.result->finish(409,err(tr("会话已关闭。")));
         }
@@ -1602,17 +1950,35 @@ J *change_json(const std::string &root,const SessionChange &change,bool with_dif
     return entry;
 }
 
-// What one turn changed, as unified diffs, for members reviewing it.
-std::string turn_diff(const std::string &root,const std::string &turn_id){
-    std::string diff;
-    for(const auto &change:session_changes(root,{turn_id})){
-        JsonPtr entry(change_json(root,change,true));
-        const std::string part=sget(entry.get(),"diff");
-        if(part.empty())continue;
-        if(diff.size()+part.size()>24000){diff+="…\n";break;}
-        diff+=part;
+// Unified diffs of several files within limit bytes; files left out are
+// named, so a member with tools can read them itself.
+struct DiffText {
+    size_t limit;
+    std::string text,left_out;
+    size_t omitted=0;
+    void add(const std::string &path,const std::string &diff){
+        if(diff.empty())return;
+        if(text.size()+diff.size()<=limit){text+=diff;return;}
+        if(text.empty())text=session_events::clip(diff,limit)+"\n";
+        else if(omitted++<20)left_out+=(left_out.empty()?"":", ")+path;
     }
-    return diff;
+    std::string finish(){
+        if(omitted){
+            std::vector<char> line(left_out.size()+256);
+            snprintf(line.data(),line.size(),tr("（还有 %zu 个文件的改动没有列出：%s）"),omitted,left_out.c_str());
+            text+=std::string(line.data())+"\n";
+        }
+        return std::move(text);
+    }
+};
+// What these turns changed, for members looking at it.
+std::string turns_diff(const std::string &root,const std::vector<std::string> &turns,size_t limit){
+    DiffText out{limit,{},{},0};
+    for(const auto &change:session_changes(root,turns)){
+        JsonPtr entry(change_json(root,change,true));
+        out.add(change.path,sget(entry.get(),"diff"));
+    }
+    return out.finish();
 }
 
 // Uncommitted work in the session's repository. Hooks, fsmonitor and the
@@ -1725,6 +2091,24 @@ J *git_state(const std::string &root,const std::string &path){
     return out.release();
 }
 
+// What a review looks at: the repository's uncommitted work, everything this
+// conversation changed, or one turn.
+std::string review_diff(const std::string &root,const std::string &scope,const std::vector<std::string> &turns){
+    if(scope=="session")return turns_diff(root,turns,REVIEW_DIFF_BYTES);
+    if(scope!="git")return turns_diff(root,{scope},REVIEW_DIFF_BYTES);
+    DiffText out{REVIEW_DIFF_BYTES,{},{},0};
+    JsonPtr listed(git_state(root,""));
+    J *files=get(listed.get(),"files");
+    for(size_t i=0;i<alen(files);i++){
+        const std::string path=sget(at(files,i),"path");
+        // An untracked directory is listed as "name/".
+        if(path.empty()||path.back()=='/')continue;
+        JsonPtr entry(git_state(root,path));
+        out.add(path,std::string(sget(entry.get(),"staged_diff"))+sget(entry.get(),"diff"));
+    }
+    return out.finish();
+}
+
 void handle_serve_client(ServeState &st,SockFd cfd){
     HttpReq req;
     if(!read_http_request(cfd,req)){close_socket(cfd);return;}
@@ -1749,7 +2133,7 @@ void handle_serve_client(ServeState &st,SockFd cfd){
         put(r.get(),"protocol",json_object_new_int(2));
         J *capabilities=arr();
         for(const char *name:{"history","events.update","events.replay","session_meta","approval.options","approval.feedback",
-                              "attachments","rewind","compact","model","files","changes","git","providers","mcp","commands","subagents","thoughts","members"})
+                              "attachments","rewind","compact","model","files","changes","git","providers","mcp","commands","subagents","thoughts","members","review","discussion"})
             add(capabilities,str(name));
         put(r.get(),"capabilities",capabilities);
         put(r.get(),"workspace",str(st.base.root));
@@ -2121,6 +2505,8 @@ void handle_serve_client(ServeState &st,SockFd cfd){
                     if(J *v=get(body.get(),"profile");v){member.profile=json_object_get_string(v);}
                     if(J *v=get(body.get(),"permission");v){member.permission=json_object_get_string(v);}
                     if(J *v=get(body.get(),"join");v){member.join=json_object_get_boolean(v);}
+                    if(J *v=get(body.get(),"review");v){member.review=json_object_get_boolean(v);}
+                    if(J *v=get(body.get(),"autofix");v){member.autofix=json_object_get_boolean(v);}
                     if(!member_name_valid(member.name)){status=400;error=tr("成员名称最多 24 个字，只能用文字、数字、- 和 _，不能叫 DeskCode。");return false;}
                     if(name_taken(member.name,member.id)){status=409;error=tr("已经有同名的成员。");return false;}
                     if(!member_permission_valid(member.permission)){status=400;error=tr("成员权限只能是 chat、read 或 write。");return false;}
@@ -2129,7 +2515,9 @@ void handle_serve_client(ServeState &st,SockFd cfd){
                     return true;
                 };
                 if(skip&&req.method=="POST"){
-                    if(found==sess->members.end()){status=404;error=tr("没有这位成员。");}
+                    const auto seat=sess->seat_cancel.find(mid);
+                    if(seat!=sess->seat_cancel.end())seat->second->store(true,std::memory_order_relaxed);
+                    else if(found==sess->members.end()){status=404;error=tr("没有这位成员。");}
                     else if(sess->speaker==mid)sess->member_cancel.store(true,std::memory_order_relaxed);
                     else{
                         auto queued=std::find(sess->round_queue.begin(),sess->round_queue.end(),mid);
@@ -2163,6 +2551,7 @@ void handle_serve_client(ServeState &st,SockFd cfd){
                     else{
                         std::erase(sess->round_queue,mid);
                         if(sess->speaker==mid)sess->member_cancel.store(true,std::memory_order_relaxed);
+                        if(const auto seat=sess->seat_cancel.find(mid);seat!=sess->seat_cancel.end())seat->second->store(true,std::memory_order_relaxed);
                         sess->members.erase(found);
                         sess->member_usage.erase(mid);
                         sess->member_cost.erase(mid);
@@ -2234,32 +2623,46 @@ void handle_serve_client(ServeState &st,SockFd cfd){
             char turn[33];
             id_string(turn);
             const std::string m=sget(body.get(),"mode");
-            bool closed=false;
+            const std::string review=sget(body.get(),"review");
+            J *discuss=get(body.get(),"discuss");
+            std::vector<std::string> seats;
+            bool closed=false,reviewer=true,scope=true,table=true;
             {
                 std::lock_guard slock(sess->mutex);
                 closed=sess->stop_worker;
+                if(discuss){
+                    J *listed=get(discuss,"members");
+                    for(size_t i=0;i<alen(listed);i++){
+                        const char *text=json_object_get_string(at(listed,i));
+                        const std::string id=text?text:"";
+                        const bool known=id==MAIN_SEAT||std::any_of(sess->members.begin(),sess->members.end(),[&](const MemberDef &m){return m.id==id;});
+                        if(!known||std::find(seats.begin(),seats.end(),id)!=seats.end()){table=false;break;}
+                        seats.push_back(id);
+                    }
+                    table=table&&seats.size()>=2&&seats.size()<=MEMBER_LIMIT;
+                }
+                if(!review.empty()){
+                    reviewer=!parse_mentions(prompt,sess->members).members.empty();
+                    scope=review=="git"||review=="session"||std::find(sess->turn_ids.begin(),sess->turn_ids.end(),review)!=sess->turn_ids.end();
+                }
             }
             if(closed){reply_error(cfd,409,tr("会话已关闭。"));return;}
+            if(!reviewer){reply_error(cfd,400,tr("请先用 @名称 指定由谁审核。"));return;}
+            if(!scope){reply_error(cfd,404,tr("没有这一轮对话。"));return;}
+            if(!table){reply_error(cfd,400,tr("讨论的参与者无效：至少要有两位，最多 8 位。"));return;}
             {
                 std::lock_guard slock(sess->mutex);
                 if(valid_mode_str(m))sess->mode=m;
-                J *entry=transcript_entry("user",prompt);
-                put(entry,"turn_id",str(turn));
-                if(alen(shown.get()))put(entry,"attachments",copy(shown.get()));
-                push_transcript(*sess,entry);
                 WorkerCommand command;
                 command.text=task;
                 command.display=prompt;
                 command.turn_id=turn;
-                sess->queue.push_back(std::move(command));
-                JsonPtr uev(obj());
-                put(uev.get(),"session_id",str(sess->id.c_str()));
-                put(uev.get(),"text",str(prompt.c_str()));
-                put(uev.get(),"turn_id",str(turn));
-                if(alen(shown.get()))put(uev.get(),"attachments",copy(shown.get()));
-                broadcast_sse(*sess,"user_message",uev.get());
-                emit_meta(*sess);
-                sess->cv.notify_all();
+                command.review=review;
+                if(discuss){
+                    command.discuss=std::clamp(json_object_get_int(get(discuss,"rounds")),1,DISCUSSION_ROUNDS);
+                    command.seats=std::move(seats);
+                }
+                enqueue_prompt(*sess,std::move(command),shown.get(),false);
             }
             JsonPtr r(obj());
             put(r.get(),"accepted",json_object_new_boolean(1));
@@ -2300,6 +2703,7 @@ void handle_serve_client(ServeState &st,SockFd cfd){
             size_t dropped=0;
             {
                 std::lock_guard slock(sess->mutex);
+                for(auto &seat:sess->seat_cancel)seat.second->store(true,std::memory_order_relaxed);
                 if(sess->pending_flag){sess->pending_decision=0;sess->cv.notify_all();}
                 if(bget(body.get(),"clear_queue")){
                     // Queued requests the user takes back; commands waiting

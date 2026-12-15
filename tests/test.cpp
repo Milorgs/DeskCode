@@ -2749,6 +2749,9 @@ static void test_member_basics(){
     CHECK(parse_mentions("@QAteam @qa_x",roster).members.empty());
     CHECK(parse_mentions("@DeskCode看看",roster).main&&!parse_mentions("@DeskCoder",roster).main);
     CHECK(parse_mentions("nobody",roster).members.empty()&&!parse_mentions("@Desk",roster).main);
+    CHECK(review_verdict("结论：通过\n看过了")=="pass"&&review_verdict("**结论：需要修改**\n1. x")=="changes"&&review_verdict("## 结论: 不通过")=="changes");
+    CHECK(review_verdict("\n> Verdict: pass")=="pass"&&review_verdict("verdict - changes needed")=="changes"&&review_verdict("Verdict: No changes needed")=="pass");
+    CHECK(review_verdict("看起来没问题").empty()&&review_verdict("").empty()&&review_verdict("结论如下").empty());
     // Notes carry a member's words to the main AI and back to the transcript.
     MemberReply reply;
     reply.text="看起来没问题";
@@ -5877,13 +5880,18 @@ static void test_serve_v2(){
     // Authorization headers of model-list requests ("" when none was sent).
     std::vector<std::string> list_auth;
     std::atomic<bool> stop_lm{false};
+    // Opening statements of a discussion being asked for right now, and the
+    // most there ever were at once; how many reviews were asked for.
+    std::atomic<int> openings{0},most_openings{0},reviews{0};
     std::thread lm_thr([&]{
-        int calls=0;
+        std::atomic<int> calls{0};
+        std::vector<std::thread> answering;
         while(!stop_lm){
             pollfd pfd{lm,POLLIN,0};
             if(poll(&pfd,1,40)<=0)continue;
             int c=accept(lm,nullptr,nullptr);if(c<0)continue;
-            FILE *fp=fdopen(c,"r+");if(!fp){close(c);continue;}
+            answering.emplace_back([&,c]{
+            FILE *fp=fdopen(c,"r+");if(!fp){close(c);return;}
             char *line=nullptr;size_t cap=0;long clen=0;
             std::string request_line,auth;
             if(getline(&line,&cap,fp)>0){
@@ -5899,10 +5907,10 @@ static void test_serve_v2(){
                 const std::string list=R"({"data":[{"id":"listed-model","context_length":131072},{"id":"other-model"}]})";
                 fprintf(fp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n%s",list.size(),list.c_str());
                 fflush(fp);fclose(fp);
-                continue;
+                return;
             }
             std::string body(clen>0&&clen<8000000?static_cast<size_t>(clen):0,'\0');
-            if(!body.empty()&&fread(body.data(),1,body.size(),fp)!=body.size()){fclose(fp);continue;}
+            if(!body.empty()&&fread(body.data(),1,body.size(),fp)!=body.size()){fclose(fp);return;}
             {std::lock_guard lock(bodies_mutex);bodies.push_back(body);}
             JsonPtr request(json_tokener_parse(body.c_str()));
             J *messages=get(request.get(),"messages");
@@ -5920,7 +5928,20 @@ static void test_serve_v2(){
             const std::string model_name=sget(request.get(),"model");
             std::string system_text;
             for(size_t i=0;i<alen(messages);i++)if(!strcmp(sget(at(messages,i),"role"),"system"))system_text=sget(at(messages,i),"content");
-            if(model_name=="member-model"||model_name=="member-chat"){
+            const bool opening=has("DISCUSS_IT")&&(has("The discussion starts")||has("讨论开始"));
+            if(opening){
+                // Holds each opening until another arrives: only speakers
+                // asked at the same time get past it quickly.
+                const int now=++openings;
+                for(int seen=most_openings.load();seen<now&&!most_openings.compare_exchange_weak(seen,now););
+                for(int i=0;i<40&&most_openings<2;i++)std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if(has("Close this discussion")||has("请你收尾这次讨论"))text="THE_CONCLUSION";
+            else if(opening)text=model_name+"_OPENS";
+            else if(has("DISCUSS_IT")&&(has("Round 2 of the discussion")||has("讨论进入第 2 轮")))text=model_name+"_ANSWERS";
+            else if(model_name=="member-model"&&(system_text.find("Verdict: pass")!=std::string::npos||system_text.find("结论：通过")!=std::string::npos))
+                text=reviews++==0?"**Verdict: changes needed**\n- REVIEW_ISSUE":"Verdict: pass\nREVIEW_FINE";
+            else if(model_name=="member-model"||model_name=="member-chat"){
                 // A member: whom it plays comes from its system prompt, the
                 // request from the last user line of the transcript it reads.
                 // serve may speak either language.
@@ -5947,6 +5968,8 @@ static void test_serve_v2(){
                 }else text=asks("ASK_TESTER")?"TESTER_SAYS @Reviewer":"TESTER_SAYS";
             }
             else if(has("Summarize this conversation"))text="SUMMARY_OF_WORK";
+            else if(has("asked for in the review")||has("审核意见修改")){if(after_tool)text="FIX_DONE";else{tool="write_file";tool_args=R"({"path":"review-fix.txt","content":"two\n","expected_sha256":null})";}}
+            else if(has("REVIEW_FLOW")){if(after_tool)text="REVIEW_DONE";else{tool="write_file";tool_args=R"({"path":"review.txt","content":"one\n","expected_sha256":null})";}}
             else if(first.find("research subagent")!=std::string::npos)text="SUB_FINDINGS";
             else if(has("EDIT_FLOW")){if(after_tool)text="EDIT_DONE";else{tool="write_file";tool_args=R"({"path":"v2.txt","content":"alpha\n","expected_sha256":null})";}}
             else if(has("DENY_FLOW")){if(after_tool)text="ADJUSTED";else{tool="run_shell";tool_args=R"({"command":"touch denied.txt"})";}}
@@ -5955,7 +5978,7 @@ static void test_serve_v2(){
             else if(has("SUB_FLOW")){if(after_tool)text="SUB_DONE";else{tool="delegate_task";tool_args=R"({"agent":"research","prompt":"look around"})";}}
             else if(has("ATTACH_FLOW"))text=has("image_url")&&has("referenced_file")?"SAW_IMAGE":"NO_IMAGE";
             else text="OK";
-            if(hung_up){fclose(fp);continue;}
+            if(hung_up){fclose(fp);return;}
             const std::string call_id="call-"+std::to_string(++calls);
             std::string resp,type;
             if(bget(request.get(),"stream")){
@@ -6002,7 +6025,10 @@ static void test_serve_v2(){
             }
             fprintf(fp,"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n%s",type.c_str(),resp.size(),resp.c_str());
             fflush(fp);fclose(fp);
+            if(opening)--openings;
+            });
         }
+        for(auto &one:answering)one.join();
     });
     auto model_saw=[&](const char *needle){
         std::lock_guard lock(bodies_mutex);
@@ -6686,6 +6712,91 @@ static void test_serve_v2(){
         CHECK(access(built_path.c_str(),F_OK)==0);
         http("POST","/api/sessions/"+sid+"/mode",R"({"mode":"full"})",code);
         CHECK(code==200);
+        // A discussion: everyone at the table speaks at the same time, then
+        // answers the others, and DeskCode concludes. Nobody changes files.
+        const auto discuss=[&](const std::string &members){
+            return http("POST","/api/sessions/"+sid+"/prompt",R"({"prompt":"DISCUSS_IT now","discuss":{"rounds":2,"members":[)"+members+"]}}",code);
+        };
+        discuss("\"main\"");
+        CHECK(code==400);
+        discuss("\"main\",\"nobody\"");
+        CHECK(code==400);
+        mark=events.size();
+        {
+            JsonPtr accepted=json_of(discuss("\"main\",\""+reviewer_id+"\",\""+tester_id+"\""));
+            CHECK(code==202);
+            const std::string turn=sget(accepted.get(),"turn_id");
+            wait_done(turn);
+            auto of_type=[&](const char *type){
+                std::lock_guard lock(events.mutex);
+                size_t count=0;
+                for(size_t i=mark;i<events.events.size();i++){
+                    J *data=events.events[i].data.get();
+                    if(events.events[i].name=="discussion"&&!strcmp(sget(data,"type"),type)&&turn==sget(data,"turn_id"))count++;
+                }
+                return count;
+            };
+            CHECK(of_type("start")==1&&of_type("round")==2&&of_type("done")==6&&of_type("end")==1);
+            CHECK(most_openings>=2);
+            // In the second round each reads what the others opened with.
+            const auto second=bodies_for("member-chat","DISCUSS_IT");
+            CHECK(second.size()==2&&second[0].find("_OPENS")==std::string::npos
+                  &&second[1].find("member-model_OPENS")!=std::string::npos&&second[1].find("model-b_OPENS")!=std::string::npos);
+            JsonPtr snap=json_of(http("GET","/api/sessions/"+sid,"",code));
+            J *entries=get(snap.get(),"transcript");
+            J *last=alen(entries)?at(entries,alen(entries)-1):nullptr;
+            CHECK(last&&!strcmp(sget(last,"role"),"discussion")&&!strcmp(sget(last,"status"),"done")&&!strcmp(sget(last,"conclusion"),"THE_CONCLUSION")
+                  &&alen(get(last,"members"))==3&&alen(get(last,"statements"))==6);
+            CHECK(last&&!strcmp(sget(at(get(last,"statements"),5),"text"),"member-chat_ANSWERS"));
+        }
+        // DeskCode goes on from the conclusion.
+        wait_done(prompt(R"({"prompt":"AFTER_DISCUSSION"})"));
+        {
+            const auto after=bodies_for("model-b","AFTER_DISCUSSION");
+            CHECK(!after.empty()&&after.front().find("THE_CONCLUSION")!=std::string::npos&&after.front().find("member-chat_ANSWERS")!=std::string::npos);
+        }
+        // A reviewer speaks only about turns that changed files, and its
+        // verdict sends DeskCode back once, until it passes.
+        http("PATCH","/api/sessions/"+sid+"/members/"+reviewer_id,R"({"join":true,"review":true,"autofix":true})",code);
+        CHECK(code==200);
+        mark=events.size();
+        wait_done(prompt(R"({"prompt":"NOTHING_CHANGED"})"));
+        CHECK(member_said(mark,reviewer_id).empty()&&reviews==0);
+        const std::string reviewed=prompt(R"({"prompt":"REVIEW_FLOW"})");
+        wait_done(reviewed);
+        auto verdict=[&](const char *value){
+            return [value,&reviewer_id](const SseEvent &e){return e.name=="member_turn"&&reviewer_id==sget(e.data.get(),"member_id")&&!strcmp(sget(e.data.get(),"verdict"),value);};
+        };
+        CHECK(events.wait(verdict("changes"),5,mark)>=0);
+        const int sent=events.wait([](const SseEvent &e){return e.name=="user_message"&&json_object_get_int(get(e.data.get(),"fix_round"))==1;},10,mark);
+        CHECK(sent>=0);
+        std::string fix;
+        if(sent>=0){
+            std::lock_guard lock(events.mutex);
+            fix=sget(events.events[static_cast<size_t>(sent)].data.get(),"turn_id");
+        }
+        wait_done(fix);
+        CHECK(events.wait(verdict("pass"),5,mark)>=0&&reviews==2);
+        CHECK(access((std::string(a.root)+"/review-fix.txt").c_str(),F_OK)==0);
+        {
+            std::lock_guard lock(events.mutex);
+            for(size_t i=mark;i<events.events.size();i++)
+                if(events.events[i].name=="turn_done"&&fix==sget(events.events[i].data.get(),"turn_id"))CHECK(!get(events.events[i].data.get(),"fix_round"));
+        }
+        // Asked by name, it reviews an earlier turn or the whole conversation.
+        http("POST","/api/sessions/"+sid+"/prompt",R"({"prompt":"look at it","review":"session"})",code);
+        CHECK(code==400);
+        http("POST","/api/sessions/"+sid+"/prompt",R"({"prompt":"@Reviewer look","review":"no-such-turn"})",code);
+        CHECK(code==404);
+        mark=events.size();
+        wait_done(prompt(R"({"prompt":"@Reviewer look","review":")"+reviewed+R"("})"));
+        CHECK(events.wait(verdict("pass"),5,mark)>=0&&reviews==3);
+        {
+            const auto seen=bodies_for("member-model","@Reviewer look");
+            CHECK(!seen.empty()&&seen.back().find("review.txt")!=std::string::npos);
+        }
+        http("PATCH","/api/sessions/"+sid+"/members/"+reviewer_id,R"({"join":false,"review":false,"autofix":false})",code);
+        CHECK(code==200);
         http("DELETE","/api/sessions/"+sid+"/members/"+tester_id,"",code);
         CHECK(code==200);
         http("DELETE","/api/sessions/"+sid+"/members/"+tester_id,"",code);
@@ -6708,6 +6819,15 @@ static void test_serve_v2(){
         std::string all=json_object_to_json_string(get(again,"transcript"));
         CHECK(all.find("after rewind")!=std::string::npos&&all.find("EDIT_FLOW")==std::string::npos);
         CHECK(all.find("REVIEWER_SAYS")!=std::string::npos&&all.find("Reviewer")!=std::string::npos);
+        // The discussion comes back as one entry, with everyone's words.
+        bool discussed=false;
+        for(size_t i=0;i<alen(get(again,"transcript"));i++){
+            J *entry=at(get(again,"transcript"),i);
+            if(strcmp(sget(entry,"role"),"discussion"))continue;
+            discussed=!strcmp(sget(entry,"conclusion"),"THE_CONCLUSION")&&alen(get(entry,"statements"))==6&&alen(get(entry,"members"))==3
+                      &&json_object_get_int(get(entry,"rounds"))==2&&*sget(entry,"turn_id");
+        }
+        CHECK(discussed);
         J *kept=get(again,"members");
         CHECK(alen(kept)==2&&!strcmp(sget(at(kept,0),"name"),"Reviewer")&&!bget(at(kept,0),"join")
               &&!strcmp(sget(at(kept,1),"name"),"Builder")&&!strcmp(sget(at(kept,1),"permission"),"write"));

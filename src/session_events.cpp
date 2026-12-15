@@ -483,9 +483,52 @@ J *transcript_entries(J *messages,size_t limit){
         add(entries,entry);
         if(alen(entries)>limit)json_object_array_del_idx(entries,0,1);
     };
+    // A discussion's notes and its conclusion come back as one entry.
+    J *table=nullptr;
+    std::string turn;
     for(size_t i=0;i<alen(messages);i++){
         J *message=at(messages,i);
         const std::string_view role=sget(message,"role");
+        if(role=="user"&&*sget(message,"_member")&&get(message,"_round")){
+            const int round=json_object_get_int(get(message,"_round"));
+            if(!table){
+                table=obj();
+                put(table,"role",str("discussion"));
+                put(table,"turn_id",str(turn.c_str()));
+                put(table,"members",arr());
+                put(table,"statements",arr());
+                put(table,"conclusion",str(""));
+                put(table,"status",str("cancelled"));
+                push(table);
+            }
+            put(table,"rounds",json_object_new_int(round));
+            J *seats=get(table,"members");
+            bool seated=false;
+            for(size_t k=0;k<alen(seats);k++)seated=seated||!strcmp(sget(at(seats,k),"id"),sget(message,"_member"));
+            if(!seated){
+                J *seat=obj();
+                put(seat,"id",str(sget(message,"_member")));
+                put(seat,"name",str(sget(message,"_author")));
+                add(seats,seat);
+            }
+            J *said=obj();
+            put(said,"round",json_object_new_int(round));
+            put(said,"member_id",str(sget(message,"_member")));
+            put(said,"name",str(sget(message,"_author")));
+            put(said,"text",str(member_note_text(message).c_str()));
+            put(said,"status",str("done"));
+            add(get(table,"statements"),said);
+            continue;
+        }
+        if(table){
+            J *open=table;
+            table=nullptr;
+            if(role=="assistant"&&bget(message,"_conclusion")){
+                put(open,"conclusion",str(sget(message,"content")));
+                put(open,"status",str("done"));
+                continue;
+            }
+        }
         if(role=="user"&&*sget(message,"_member")){
             // A member's reply rides in the main context as a user message.
             const std::string text=member_note_text(message);
@@ -495,6 +538,7 @@ J *transcript_entries(J *messages,size_t limit){
             put(entry,"text",str(text.c_str()));
             put(entry,"author",str(sget(message,"_member")));
             put(entry,"author_name",str(sget(message,"_author")));
+            if(*sget(message,"_verdict"))put(entry,"verdict",str(sget(message,"_verdict")));
             push(entry);
         }else if(role=="user"){
             const std::string text=user_message_text(message);
@@ -503,6 +547,7 @@ J *transcript_entries(J *messages,size_t limit){
             put(entry,"role",str("user"));
             put(entry,"text",str(text.c_str()));
             if(*sget(message,"_turn"))put(entry,"turn_id",str(sget(message,"_turn")));
+            turn=sget(message,"_turn");
             push(entry);
         }else if(role=="assistant"){
             J *content=get(message,"content");

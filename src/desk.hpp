@@ -382,20 +382,36 @@ void carry_context(App &app);
 struct MemberDef {
     std::string id,name,persona,profile,permission="read";
     bool join=true;
+    // review: speaks only after turns that changed files, and ends in a
+    // verdict. autofix: DeskCode goes on by itself when it asks for changes.
+    bool review=false,autofix=false;
 };
 struct Mentions {
     bool main=false;                  // @DeskCode
     std::vector<std::string> members; // member ids, in the order first named
 };
+// Where one speaker's words and tools go when several speak at once; without
+// these the session's own hooks are used.
+struct MemberHooks {
+    std::function<void(const std::string &)> text,thought;
+    std::function<void(const char *,const char *,J *)> tool_start;
+    std::function<void(const char *,const char *,J *,J *)> tool_end;
+};
+// The id DeskCode itself has among those who discuss.
+constexpr const char *MAIN_SEAT="main";
 struct MemberTurn {
     MemberDef member;
     J *config=nullptr;                // the member's model configuration (borrowed)
     std::vector<MemberDef> roster;
     std::string diff,reason;
+    bool review=false;                // judge the diff and give a verdict
+    bool discuss=false;               // a seat in a discussion: reads, never writes
+    const MemberHooks *hooks=nullptr;
 };
 struct MemberReply {
     bool ok=false,cancelled=false;
     std::string text,tools,error;
+    std::string verdict;              // of a review: "pass", "changes" or ""
     TokenUsage usage{};
 };
 // How many bytes of messages and tools one request may carry for app's model.
@@ -407,6 +423,8 @@ bool member_from_json(J *value,MemberDef &out);
 Mentions parse_mentions(std::string_view text,const std::vector<MemberDef> &members);
 // The conversation as members read it, every author named, within budget bytes.
 std::string member_transcript(J *messages,size_t budget);
+// The verdict a review opens with: "pass", "changes", or "" when it has none.
+std::string review_verdict(std::string_view text);
 // What a member said, from the note that carries it in the main context.
 std::string member_note_text(J *message);
 // A member's reply as the main AI sees it: a user message that names its author.
@@ -414,6 +432,23 @@ J *member_note(const MemberDef &member,const MemberReply &reply);
 // One member's turn: its own App, the session's hooks for streaming, tool
 // cards and approvals, and the session's turn id for its file changes.
 MemberReply run_member_turn(App &session,const MemberTurn &turn,std::atomic<bool> *cancel);
+// The same turn in two steps, so several can run at once: building it reads
+// the session and belongs on the session's thread, run() touches only the
+// member's own App and may run on any thread. turn and its config must
+// outlive it.
+class MemberRun {
+public:
+    MemberRun(App &session,const MemberTurn &turn,std::atomic<bool> *cancel);
+    ~MemberRun();
+    MemberRun(const MemberRun &)=delete;
+    MemberRun &operator=(const MemberRun &)=delete;
+    MemberReply run();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+// What someone said in a discussion, for the main AI's context and history.
+J *discussion_note(const MemberDef &member,const MemberReply &reply,int round);
 bool history_save_members(const App &app,const std::string &id,J *members);
 int store_load(App *a);
 bool valid_reasoning_effort(J *config,J *value);
