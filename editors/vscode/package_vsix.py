@@ -124,7 +124,7 @@ def build_vsixmanifest_xml(pkg: Dict[str, object], rel_paths: Iterable[str]) -> 
 
     lines = [
         '<?xml version="1.0" encoding="utf-8"?>',
-        '<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">',
+        '<PackageManifest Version="2.0.1" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">',
         "  <Metadata>",
         f'    <Identity Language="en-US" Id={quoteattr(ext_id)} Version={quoteattr(version)} Publisher={quoteattr(publisher)} />',
         f"    <DisplayName>{escape(display_name)}</DisplayName>",

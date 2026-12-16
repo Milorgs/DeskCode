@@ -55,7 +55,7 @@ Both share model configurations and conversation history, on Linux, Windows and 
 
 ## Quick Install
 
-Latest version: **2.0.0** (five pre-built platform archives + VS Code `.vsix`: [GitHub Releases](https://github.com/Milorgs/DeskCode/releases))
+Latest version: **2.0.1** (five pre-built platform archives + VS Code `.vsix`: [GitHub Releases](https://github.com/Milorgs/DeskCode/releases))
 
 ### Linux (`x86_64` & `arm64`)
 
@@ -266,7 +266,7 @@ desk plugin validate ./my-plugin           # Validate manifest and bundle layout
 ```
 
 ### 6. IDE Integration & `desk serve` Shared-Session Daemon
-- **VS Code Extension ([`editors/vscode/`](editors/vscode/README.md))**: Download `deskcode-vscode-2.0.0.vsix` from [GitHub Releases](https://github.com/Milorgs/DeskCode/releases) and run `code --install-extension deskcode-vscode-2.0.0.vsix` for a native sidebar chat with 4 modes, native side-by-side diffs, inline permission approvals, and editor context actions (*Ask DeskCode About Selection* / *Fix Diagnostics in File*).
+- **VS Code Extension ([`editors/vscode/`](editors/vscode/README.md))**: Download `deskcode-vscode-2.0.1.vsix` from [GitHub Releases](https://github.com/Milorgs/DeskCode/releases) and run `code --install-extension deskcode-vscode-2.0.1.vsix` for a native sidebar chat with 4 modes, native side-by-side diffs, inline permission approvals, and editor context actions (*Ask DeskCode About Selection* / *Fix Diagnostics in File*).
 - **Shared-Session Daemon (`desk serve` + `desk attach`)**: Run `desk serve --port 7890 --notify` to open the built-in Web Console (`http://127.0.0.1:7890`) and attach from any terminal (`desk attach -p "..."`), browser, or Python `DeskServeClient` with live remote approvals. Sessions are saved to the conversation history and survive a daemon restart; structured events, reconnect replay, rewind, compaction and change review are described in [serve protocol 2](docs/serve-protocol.md) (in Chinese).
 - **DeskCode Desktop ([`desktop/`](desktop/README.md))**: the Linux graphical client starts a `desk serve` of its own with its bundled engine (random token, loopback only), or connects to a running instance from its settings.
 - **Zed / JetBrains ACP**: Run `desk acp` to expose DeskCode over ACP v1 (`stdio` newline-delimited JSON-RPC 2.0) in **Zed**, **JetBrains IDEs**, and other ACP-capable editors. Example Zed `settings.json`:

@@ -1,7 +1,7 @@
 {
   "name": "deskcode-desktop",
   "productName": "DeskCode Desktop",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "DeskCode desktop client: a graphical front end for desk serve.",
   "private": true,
   "license": "MIT",

@@ -20,7 +20,7 @@
 
 ## 两个特点
 
-**桌面端：叫几个 AI 一起讨论。** 点输入框旁的「讨论」，选两到八位成员，每位可以用不同厂商的模型、有自己的身份。大家先同时独立发言，再互相回应，最后由 DeskCode 整理成结论、共识、分歧和下一步，点「按结论开始做」就动手。讨论过的成员留在对话里，之后 `@` 到谁谁回答。
+**桌面端：叫几个 AI 一起讨论。** 点输入框旁的「讨论」，勾选两到八位参加的 AI，每位可以用不同厂商的模型、有自己的身份。大家先同时独立发言，再互相回应，最后由 DeskCode 整理成结论、共识、分歧和下一步，点「按结论开始做」就动手。讨论过的成员留在对话里，之后 `@` 到谁谁回答。
 
 **命令行：几件事同时做。** 在对话里输入一行，每个任务在自己的 Git worktree 里进行，互不干扰，做完合并回工作区，`/undo` 可以一起撤回：
 
@@ -55,7 +55,7 @@
 
 ## 快速安装
 
-当前最新版本：**2.0.0**（五平台预编译包与 VS Code `.vsix`：[GitHub Releases](https://github.com/Milorgs/DeskCode/releases)）
+当前最新版本：**2.0.1**（五平台预编译包与 VS Code `.vsix`：[GitHub Releases](https://github.com/Milorgs/DeskCode/releases)）
 
 ### Linux (`x86_64` & `arm64`)
 
@@ -266,7 +266,7 @@ desk plugin validate ./my-plugin           # 校验插件目录结构与清单
 ```
 
 ### 6. IDE 接入与 `desk serve` 多端共享守护模式
-- **VS Code 扩展（[`editors/vscode/`](editors/vscode/README.md)）**：从 [GitHub Releases](https://github.com/Milorgs/DeskCode/releases) 下载 `deskcode-vscode-2.0.0.vsix` 后执行 `code --install-extension deskcode-vscode-2.0.0.vsix`，即可在侧边栏使用流式对话、四档模式切换、双栏原生 Diff 审阅、权限审批以及右键「选中代码提问 / 修复当前文件报错」。
+- **VS Code 扩展（[`editors/vscode/`](editors/vscode/README.md)）**：从 [GitHub Releases](https://github.com/Milorgs/DeskCode/releases) 下载 `deskcode-vscode-2.0.1.vsix` 后执行 `code --install-extension deskcode-vscode-2.0.1.vsix`，即可在侧边栏使用流式对话、四档模式切换、双栏原生 Diff 审阅、权限审批以及右键「选中代码提问 / 修复当前文件报错」。
 - **多端共享会话守护进程（`desk serve` + `desk attach`）**：运行 `desk serve --port 7890 --notify` 打开内置 Web 控制台（`http://127.0.0.1:7890`），可在多个终端（`desk attach -p "..."`）、浏览器或移动端隧道上共享同一个实时会话并跨端点击批准。会话会存入对话历史，重启守护进程后可以接着用；结构化事件、断线补发、回退、压缩和改动查看等接口见 [serve 协议 v2](docs/serve-protocol.md)。
 - **DeskCode Desktop（[`desktop/`](desktop/README.md)）**：图形客户端，用自带的引擎拉起只属于自己的 `desk serve`（随机令牌、仅本机），也可以在设置里连接已经运行的实例。
 - **Zed / JetBrains ACP 接入**：运行 `desk acp` 启动标准 ACP v1 服务端。例如在 Zed `settings.json` 中添加：

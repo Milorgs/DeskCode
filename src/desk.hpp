@@ -32,7 +32,7 @@
 #include <functional>
 #include <optional>
 #include <map>
-#define VERSION "2.0.0"
+#define VERSION "2.0.1"
 // Tool arguments carry whole files for write_file (FILE_LIMIT), and JSON
 // escaping can double or triple them: quotes, newlines, \uXXXX for non-ASCII.
 #define TOOL_ARGUMENTS_LIMIT (2*1024*1024)

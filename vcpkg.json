@@ -1,6 +1,6 @@
 {
   "name": "desk-agent",
-  "version-string": "2.0.0",
+  "version-string": "2.0.1",
   "dependencies": [
     "curl",
     "json-c",
