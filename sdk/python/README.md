@@ -112,6 +112,15 @@ print(client.changes(sid))                  # 本会话改过的文件
 client.rewind(sid, turn)                    # 撤回这一轮（同时还原文件）
 ```
 
+几个 AI 一起讨论，再请其中一位审核改动：
+
+```python
+critic = client.add_member(sid, "评审", profile="另一个模型配置", review=True, autofix=True)
+client.discuss(sid, "登录接口要不要加限流？", ["main", critic["id"]], rounds=2)   # 进展在 discussion 事件里
+client.send_prompt(sid, "@评审 看看这些改动", review="session")                  # 结论在 member_turn 的 verdict 里
+client.search("限流")                                                          # 在保存的对话内容里找
+```
+
 断线后用 `stream_frames(sid, last_event_id=上次的 frame.id)` 接着收。会话会存入对话历史：`list_history()`、`resume_session(对话 ID)`、`rename_session()`、`close_session(forget=True)`。模型配置可以不经终端管理：`provider_presets()`、`list_models()`、`save_provider()`、`delete_provider()`、`set_active_provider()`；响应里不带密钥。接口说明见仓库的 `docs/serve-protocol.md`。
 
 ### 本地测试

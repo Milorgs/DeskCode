@@ -232,6 +232,18 @@ class TestServeProtocolV2(unittest.TestCase):
                         client.skip_member(sid, member["id"])  # not waiting to speak
                     with self.assertRaises(ValueError):
                         client.update_member(sid, member["id"], role="x")
+                    reviewer = client.update_member(sid, member["id"], review=True, autofix=True)
+                    self.assertTrue(reviewer["review"] and reviewer["autofix"])
+                    with self.assertRaises(DeskError):
+                        client.discuss(sid, "alone?", ["main"])  # takes two
+                    with self.assertRaises(DeskError):
+                        client.send_prompt(sid, "look", review="session")  # names nobody
+                    for frame in client.stream_frames(
+                            sid, on_ready=lambda: client.discuss(sid, "which way?", ["main", member["id"]], rounds=1)):
+                        if frame.name == "discussion" and frame.data.get("type") == "end":
+                            break
+                    self.assertEqual([e["role"] for e in client.get_session(sid)["transcript"]][-1], "discussion")
+                    self.assertIn(cid, [hit["id"] for hit in client.search("which way?")])
                     self.assertTrue(client.remove_member(sid, member["id"])["removed"])
                     self.assertEqual(client.get_session(sid)["members"], [])
                     self.assertNotIn("fake-sdk-key", json.dumps(client.providers()))

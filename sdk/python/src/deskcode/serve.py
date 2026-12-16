@@ -8,7 +8,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ._errors import DeskError
 
@@ -195,14 +195,32 @@ class DeskServeClient:
         return {"type": "file", "path": os.fspath(path)}
 
     def send_prompt(self, session_id: str, prompt: str, mode: Optional[str] = None,
-                    attachments: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-        """Queue a request; the reply has its ``turn_id`` (used by :meth:`rewind`)."""
+                    attachments: Optional[List[Dict[str, Any]]] = None, *,
+                    review: Optional[str] = None) -> Dict[str, Any]:
+        """Queue a request; the reply has its ``turn_id`` (used by :meth:`rewind`).
+
+        With ``review`` the member named in the prompt (``@name``) reviews changes: those of a
+        turn (its ``turn_id``), of the whole ``"session"``, or the uncommitted ones in ``"git"``.
+        Its ``member_turn`` event carries the ``verdict``, ``pass`` or ``changes``."""
         payload: Dict[str, Any] = {"prompt": prompt}
         if mode:
             payload["mode"] = mode
         if attachments:
             payload["attachments"] = list(attachments)
+        if review:
+            payload["review"] = review
         return self._request("POST", f"/api/sessions/{self._sid(session_id)}/prompt", payload)
+
+    def discuss(self, session_id: str, question: str, members: Sequence[str], rounds: int = 2) -> Dict[str, Any]:
+        """Let two to eight ``members`` discuss a question: ids of members, and ``"main"`` for
+        DeskCode itself. Each round (1 to 3) all speak at the same time, then DeskCode concludes.
+        Progress arrives as ``discussion`` events."""
+        return self._request("POST", f"/api/sessions/{self._sid(session_id)}/prompt",
+                             {"prompt": question, "discuss": {"rounds": rounds, "members": list(members)}})
+
+    def search(self, query: str) -> List[Dict[str, Any]]:
+        """Find saved conversations by what was said in them."""
+        return list(self._request("GET", "/api/search" + self._query(q=query)).get("results", []))
 
     def approve(self, session_id: str, allow: bool = True, request_id: str = "", *,
                 option: Optional[str] = None, feedback: Optional[str] = None) -> Dict[str, Any]:
@@ -235,19 +253,23 @@ class DeskServeClient:
 
     # Members: other AIs invited into a session.
     def add_member(self, session_id: str, name: str, profile: str = "", *, persona: str = "",
-                   permission: str = "read", join: bool = True) -> Dict[str, Any]:
+                   permission: str = "read", join: bool = True, review: bool = False,
+                   autofix: bool = False) -> Dict[str, Any]:
         """Invite another AI that speaks with the model configuration ``profile`` (the session's
         when empty). ``permission`` is ``chat`` (talks only), ``read`` (reads the workspace) or
         ``write`` (edits files and runs commands, asking as the session's mode does). With
-        ``join`` it speaks after every request; otherwise only when named with ``@name``."""
-        payload: Dict[str, Any] = {"name": name, "persona": persona, "permission": permission, "join": join}
+        ``join`` it speaks after every request; otherwise only when named with ``@name``. With ``review`` as well, it speaks only about
+        requests that changed files and gives a verdict; ``autofix`` then sends DeskCode back to
+        work, at most twice, until it passes."""
+        payload: Dict[str, Any] = {"name": name, "persona": persona, "permission": permission, "join": join,
+                                   "review": review, "autofix": autofix}
         if profile:
             payload["profile"] = profile
         return dict(self._request("POST", f"/api/sessions/{self._sid(session_id)}/members", payload)["member"])
 
     def update_member(self, session_id: str, member_id: str, **fields: Any) -> Dict[str, Any]:
-        """Change ``name``, ``profile``, ``persona``, ``permission`` or ``join`` of a member."""
-        unknown = set(fields) - {"name", "profile", "persona", "permission", "join"}
+        """Change ``name``, ``profile``, ``persona``, ``permission``, ``join``, ``review`` or ``autofix`` of a member."""
+        unknown = set(fields) - {"name", "profile", "persona", "permission", "join", "review", "autofix"}
         if unknown:
             raise ValueError(f"unknown member fields: {', '.join(sorted(unknown))}")
         path = f"/api/sessions/{self._sid(session_id)}/members/{self._sid(member_id)}"
