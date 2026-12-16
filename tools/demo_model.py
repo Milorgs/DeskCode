@@ -7,7 +7,7 @@
 - 审核：第一次指出一个真实存在的漏洞，改完之后通过；
 - /parallel 的每一条任务各写各的文件。
 
-用法：python3 -I tools/demo_model.py <端口文件> [每个字的秒数]
+用法：python3 -I tools/demo_model.py <端口文件> [每个字的秒数] [开口前等待的倍数]
 """
 import hashlib
 import json
@@ -18,6 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PACE = 0.018
+WAIT = 1.0
 
 LOGIN_OLD = '''"""登录：检查密码，发会话令牌。"""
 import hashlib
@@ -103,7 +104,7 @@ OPENING = {
 }
 SECOND = {
     "demo-a": "同意先做字典版。关于锁死别人的账号：五分钟自动解锁，代价可以接受。\n\n补一条：比较密码摘要要用**固定时间比较**，现在的 `!=` 会泄露信息。",
-    "demo-b": "接受按账号计数，我撤回按 IP 的想法。\n\n赞成加固定时间比较，只多一行 `secrets.compare_digest`。提示语放到下一步，这次不碰界面。",
+    "demo-b": "同意按账号计数，字典的键就用账号名。\n\n赞成加固定时间比较，只多一行 `secrets.compare_digest`。提示语放到下一步，这次不碰界面。",
     "demo-c": "没有反对意见。提示语可以下一步再做，但接口要留出口：`locked(name)` 单独成一个函数，界面才问得到。",
 }
 CONCLUSION = (
@@ -237,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         try:
-            time.sleep(0.5 + 0.35 * (sum(map(ord, request.get("model") or "")) % 3))
+            time.sleep(WAIT * (0.5 + 0.35 * (sum(map(ord, request.get("model") or "")) % 3)))
             if calls:
                 send({"tool_calls": [dict(calls[0], index=0)]})
                 send({}, "tool_calls")
@@ -252,9 +253,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global PACE
+    global PACE, WAIT
     if len(sys.argv) > 2:
         PACE = float(sys.argv[2])
+    if len(sys.argv) > 3:
+        WAIT = float(sys.argv[3])
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     with open(sys.argv[1], "w") as handle:
         handle.write(str(server.server_address[1]))

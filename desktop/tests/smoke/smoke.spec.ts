@@ -28,7 +28,7 @@ let page: Page;
 const get = (id: string) => page.getByTestId(id);
 
 async function shot(name: string): Promise<void> {
-  await page.screenshot({ path: path.join(shots, `${process.platform}-${name}.png`), animations: 'disabled' });
+  await page.screenshot({ path: path.join(shots, `${process.platform}-${name}.png`), animations: 'disabled' }).catch((error: Error) => console.warn(`no picture of ${name}: ${error.message.split('\n')[0]}`));
 }
 
 function environment(): Record<string, string> {
@@ -70,7 +70,7 @@ test.beforeAll(async () => {
   modelUrl = `http://127.0.0.1:${fs.readFileSync(portFile, 'utf8').trim()}/v1`;
   app = await electron.launch({
     ...(executable ? { executablePath: executable } : {}),
-    args: [...(executable ? [] : [desktop]), '--lang=zh-CN', ...(process.env.DESK_E2E_WAYLAND ? ['--ozone-platform=wayland'] : [])],
+    args: [...(executable ? [] : [desktop]), '--lang=zh-CN', ...(process.env.DESK_E2E_WAYLAND ? ['--ozone-platform=wayland', ...(fs.existsSync('/dev/dri') ? [] : ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])] : [])],
     env: { ...environment(), ...(process.env.DESK_E2E_WAYLAND ? { XDG_RUNTIME_DIR: process.env.DESK_E2E_RUNTIME ?? '', WAYLAND_DISPLAY: process.env.DESK_E2E_WAYLAND } : {}) },
     timeout: 90_000,
     colorScheme: null,

@@ -92,7 +92,7 @@ function command(): { executable: string; args: string[]; env: Record<string, st
   if (process.env.DESK_E2E_WAYLAND && process.env.DESK_E2E_RUNTIME) {
     env.XDG_RUNTIME_DIR = process.env.DESK_E2E_RUNTIME;
     env.WAYLAND_DISPLAY = process.env.DESK_E2E_WAYLAND;
-    args.push('--ozone-platform=wayland');
+    args.push('--ozone-platform=wayland', ...(fs.existsSync('/dev/dri') ? [] : ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']));
   }
   // The electron package's main export is the path of its binary.
   const executable = installed ?? (createRequire(__filename)('electron') as string);
@@ -113,7 +113,8 @@ async function launch(): Promise<void> {
 
 async function shot(name: string): Promise<void> {
   // Fade-in animations jump to their end, so dialogs are not caught half drawn.
-  await page.screenshot({ path: path.join(shotDir, `${name}.png`), animations: 'disabled' });
+  // Pictures are for people to look at; a machine that cannot take one still runs the tests.
+  await page.screenshot({ path: path.join(shotDir, `${name}.png`), animations: 'disabled' }).catch((error: Error) => console.warn(`no picture of ${name}: ${error.message.split('\n')[0]}`));
 }
 
 /** Settings are in the menu of the bottom-left corner. */
