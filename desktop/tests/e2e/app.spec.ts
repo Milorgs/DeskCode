@@ -99,7 +99,29 @@ function command(): { executable: string; args: string[]; env: Record<string, st
   return { executable, args, env };
 }
 
+/** Whether the page gets frames to draw; without them every click waits for ever. */
+function drawing(): Promise<boolean> {
+  return page.evaluate(
+    () =>
+      new Promise<boolean>((resolve) => {
+        const frame = (globalThis as unknown as { requestAnimationFrame(callback: () => void): void }).requestAnimationFrame;
+        setTimeout(() => resolve(false), 5000);
+        frame(() => frame(() => resolve(true)));
+      }),
+  );
+}
+
+/** Starts the app. The headless weston of these tests sometimes gives a new window no frames; that one is started again. */
 async function launch(): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    await launchOnce();
+    if (attempt === 3 || (await drawing())) return;
+    console.warn('the compositor draws nothing for this window; starting the app again');
+    await app.close();
+  }
+}
+
+async function launchOnce(): Promise<void> {
   const { args, env } = command();
   // Without executablePath Playwright finds Electron itself and adds its loader.
   // colorScheme: null leaves prefers-color-scheme to the app (nativeTheme).
