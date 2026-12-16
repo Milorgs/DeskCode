@@ -344,6 +344,7 @@ ctest --test-dir build/windows -C Release --output-on-failure
 
 ## 相关链接
 
+- **作品介绍**：[docs/introduction.md](docs/introduction.md)（使用方式、亮点、测试和关键技术）
 - **版本发布与安装包下载**：[GitHub Releases](https://github.com/Milorgs/DeskCode/releases)
 - **版本更新说明**：[docs/releases/](docs/releases/)
 - **早期迭代与工程记录**：[docs/development.md](docs/development.md)
