@@ -80,8 +80,6 @@ function cleanMembers(value: unknown): SavedMember[] {
       persona: typeof input.persona === 'string' ? input.persona.slice(0, 4000) : '',
       permission: oneOf(input.permission, MEMBER_PERMISSIONS, 'read'),
       join: input.join !== false,
-      review: input.review === true,
-      autofix: input.autofix === true,
       auto: input.auto === true,
     });
     if (members.length >= SAVED_MEMBER_LIMIT) break;

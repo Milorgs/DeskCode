@@ -6,10 +6,8 @@ import { useT } from '../../state/hooks';
 import { groupTimeline, speakerOf } from '../../state/timeline';
 import { openRewind } from '../../state/ui';
 import { changedFiles } from '../../state/changes';
-import { opensAsReview } from '../../lib/review';
 import { ApprovalCard } from '../approval/ApprovalCard';
 import { DiscussionBoard } from '../discussion/DiscussionBoard';
-import { ReviewCard } from '../review/ReviewCard';
 import { MemberAvatar } from '../members/MemberAvatar';
 import { RoundStatus, SpeakerLabel } from '../members/Speaker';
 import { retryTurn } from '../../state/store';
@@ -32,7 +30,6 @@ function Item({ item, view, last, latest }: { item: TimelineItem; view: SessionV
         <UserMessage
           text={item.text}
           attachments={item.attachments}
-          fixRound={item.fixRound}
           onRewind={idle && item.turnId && !view.closed ? () => openRewind(view.id, item.turnId) : undefined}
         />
       );
@@ -43,17 +40,7 @@ function Item({ item, view, last, latest }: { item: TimelineItem; view: SessionV
       return (
         <div className="group/msg">
           <div data-testid="assistant-message">
-            {item.author && (item.verdict || (item.streaming && opensAsReview(item.text))) ? (
-              <ReviewCard
-                text={item.text}
-                streaming={item.streaming}
-                verdict={item.verdict}
-                author={item.authorName ?? ''}
-                actionable={latest && view.running.length === 0 && view.queue.length === 0 && !view.closed}
-              />
-            ) : (
-              <Markdown text={item.text} streaming={item.streaming} />
-            )}
+            <Markdown text={item.text} streaming={item.streaming} />
           </div>
           {!item.streaming && item.text.trim() && <MessageActions text={item.text} author={item.author ? item.authorName : undefined} always={latest} />}
         </div>
@@ -98,7 +85,6 @@ function Item({ item, view, last, latest }: { item: TimelineItem; view: SessionV
           last={last}
           files={turnFiles(view, item)}
           view={view}
-          turnId={item.turnId}
           onRetry={retry ? () => void retryTurn(view.id, item.turnId) : undefined}
         />
       );

@@ -22,24 +22,20 @@ const PERMISSIONS: { id: MemberPermission; icon: typeof Eye }[] = [
   { id: 'write', icon: PenLine },
 ];
 
-/** When a member speaks: after every turn, only about changes, or only when named. */
-type When = 'always' | 'review' | 'named';
-const WHEN: Record<When, { join: boolean; review: boolean }> = {
-  always: { join: true, review: false },
-  review: { join: true, review: true },
-  named: { join: false, review: false },
-};
+/** When a member speaks: after every turn, or only when named. */
+type When = 'always' | 'named';
+const WHEN: Record<When, { join: boolean }> = { always: { join: true }, named: { join: false } };
 
-function whenOf(member: { join: boolean; review?: boolean }): When {
-  return !member.join ? 'named' : member.review ? 'review' : 'always';
+function whenOf(member: { join: boolean }): When {
+  return member.join ? 'always' : 'named';
 }
 
 function WhenChoice({ value, onChange, disabled }: { value: When; onChange: (value: When) => void; disabled?: boolean }) {
   const t = useT();
   return (
     <div>
-      <div className="grid grid-cols-3 gap-1 rounded-lg bg-subtle p-0.5" role="radiogroup" aria-label={t('members.when')}>
-        {(['always', 'review', 'named'] as const).map((id) => (
+      <div className="grid grid-cols-2 gap-1 rounded-lg bg-subtle p-0.5" role="radiogroup" aria-label={t('members.when')}>
+        {(['always', 'named'] as const).map((id) => (
           <button
             key={id}
             type="button"
@@ -244,7 +240,6 @@ function MemberForm({
     if (!name.trim() || filled) setName(memberNameProblem(roleName, others) === 'members.nameTaken' ? `${roleName}2` : roleName);
     setPersona(t(`members.role.${role.id}.persona`));
     setPermission(role.permission);
-    if (role.id === 'reviewer') setWhen('review');
   };
 
   const submit = async () => {
@@ -406,7 +401,7 @@ function MemberCard({
       return;
     }
     const { name, persona, profile, permission, join } = member;
-    void saveMember({ name, persona, profile, permission, join, review: !!member.review, autofix: !!member.autofix, auto: false }).then(() => toast('info', t('members.savedToast', { name })));
+    void saveMember({ name, persona, profile, permission, join, auto: false }).then(() => toast('info', t('members.savedToast', { name })));
   };
 
   return (
@@ -496,15 +491,6 @@ function MemberCard({
       )}
       <div className="mt-2 border-t border-line pt-2">
         <WhenChoice value={when} onChange={(next) => void changeWhen(next)} disabled={switching} />
-        {when === 'review' && (
-          <div className="fade-in mt-2 flex items-center gap-2" title={t('members.autofix.hint')}>
-            <span className="min-w-0 flex-1 truncate text-xs text-muted">
-              {t('members.autofix')}
-              <span className="text-faint"> · {t('members.autofix.hint')}</span>
-            </span>
-            <Switch checked={!!member.autofix} onChange={(autofix) => void change({ autofix })} label={t('members.autofix')} testId="member-autofix" />
-          </div>
-        )}
       </div>
     </div>
   );

@@ -5,7 +5,6 @@ import { useT } from '../../state/hooks';
 import type { SessionView } from '../../state/events';
 import { approvePlan } from '../../state/store';
 import { openDrawer, useUi } from '../../state/ui';
-import { ReviewMenu } from '../review/ReviewMenu';
 
 export function TurnFooter({
   status,
@@ -15,7 +14,6 @@ export function TurnFooter({
   last,
   files = 0,
   view,
-  turnId,
   onRetry,
 }: {
   status: TurnStatus;
@@ -23,10 +21,9 @@ export function TurnFooter({
   durationMs: number | null;
   error: string;
   last: boolean;
-  /** How many files the turn changed: it offers to show them, and a review of them. */
+  /** How many files the turn changed: it offers to show them. */
   files?: number;
   view?: SessionView;
-  turnId?: string;
   /** Offered on the last turn when it failed or was stopped. */
   onRetry?: () => void;
 }) {
@@ -56,7 +53,7 @@ export function TurnFooter({
           <span className="ml-1 flex items-center gap-0.5" data-testid="turn-changes">
             <button
               type="button"
-              title={t('review.view')}
+              title={t('thread.viewChanges')}
               data-testid="turn-view-changes"
               onClick={() => {
                 useUi.setState({ changeSource: 'session' });
@@ -65,9 +62,8 @@ export function TurnFooter({
               className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-muted hover:bg-hover hover:text-fg"
             >
               <FileDiff size={13} />
-              {t('review.files', { count: files })}
+              {t('thread.changedFiles', { count: files })}
             </button>
-            {turnId && <ReviewMenu view={view} scope={turnId} />}
           </span>
         )}
       </div>

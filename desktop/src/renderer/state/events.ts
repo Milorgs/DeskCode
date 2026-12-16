@@ -20,7 +20,6 @@ import type {
   ToolMeta,
   ToolStatus,
   TurnStatus,
-  Verdict,
 } from '../../shared/protocol';
 
 export interface ToolCallView {
@@ -46,9 +45,8 @@ export interface Authored {
 }
 
 export type TimelineItem =
-  /** fixRound: sent by a review that asked for changes, the first or second time. */
-  | { type: 'user'; key: string; turnId: string; text: string; attachments: AttachmentRecord[]; fixRound?: number }
-  | ({ type: 'assistant'; key: string; text: string; streaming: boolean; verdict?: Verdict } & Authored)
+  | { type: 'user'; key: string; turnId: string; text: string; attachments: AttachmentRecord[] }
+  | ({ type: 'assistant'; key: string; text: string; streaming: boolean } & Authored)
   | Discussion
   | ({ type: 'thought'; key: string; text: string; streaming: boolean; startedAt: number | null; endedAt: number | null } & Authored)
   | ({ type: 'tool'; key: string; call: ToolCallView } & Authored)
@@ -75,7 +73,6 @@ export interface QueuedPrompt {
   turnId: string;
   text: string;
   attachments: AttachmentRecord[];
-  fixRound?: number;
 }
 
 export interface SessionView {
@@ -186,7 +183,6 @@ export function fromSnapshot(snapshot: SessionSnapshot, now: number, previous?: 
     const key = `k${view.nextKey++}`;
     if (entry.role === 'user') {
       const record: QueuedPrompt = { turnId: entry.turn_id ?? '', text: entry.text ?? '', attachments: entry.attachments ?? [] };
-      if (entry.fix_round) record.fixRound = entry.fix_round;
       if (queuedIndexes.has(index)) {
         view.queue.push(record);
         return;
@@ -198,7 +194,7 @@ export function fromSnapshot(snapshot: SessionSnapshot, now: number, previous?: 
       }
     } else if (entry.role === 'assistant') {
       const by = authorOf(entry.author, entry.author_name, view);
-      view.items.push({ type: 'assistant', key, text: entry.text ?? '', streaming: false, ...by, ...(entry.verdict ? { verdict: entry.verdict } : {}) });
+      view.items.push({ type: 'assistant', key, text: entry.text ?? '', streaming: false, ...by });
     } else if (entry.role === 'discussion') {
       view.items.push({
         type: 'discussion',
@@ -315,7 +311,6 @@ function applyOne(view: SessionView, event: StreamEvent, now: number): void {
         turnId: typeof data.turn_id === 'string' ? data.turn_id : '',
         text: typeof data.text === 'string' ? data.text : '',
         attachments: Array.isArray(data.attachments) ? (data.attachments as AttachmentRecord[]) : [],
-        ...(typeof data.fix_round === 'number' && data.fix_round > 0 ? { fixRound: data.fix_round } : {}),
       };
       if (view.items.some((item) => item.type === 'user' && item.turnId === prompt.turnId && prompt.turnId)) break;
       if (view.queue.some((queued) => queued.turnId === prompt.turnId && prompt.turnId)) break;
@@ -353,11 +348,6 @@ function applyOne(view: SessionView, event: StreamEvent, now: number): void {
       const author = typeof data.member_id === 'string' ? data.member_id : '';
       if (!author) break;
       closeStreams(view, now);
-      if (data.verdict === 'pass' || data.verdict === 'changes') {
-        const index = lastIndexWhere(view.items, (item) => item.type === 'user' || (item.type === 'assistant' && item.author === author));
-        const item = view.items[index];
-        if (item?.type === 'assistant') view.items[index] = { ...item, verdict: data.verdict };
-      }
       if (data.status === 'failed' || data.status === 'skipped') {
         const { authorName } = authorOf(author, data.name, view);
         view.items.push({

@@ -48,7 +48,7 @@ describe('running in the background', () => {
   it('keeps members for later, one per name and only usable ones', () => {
     const file = path.join(root, 'd', 'settings.json');
     const store = new SettingsStore(file);
-    const member = { name: '评审', persona: '', profile: 'A', permission: 'read', join: true, review: true, autofix: false, auto: true } as const;
+    const member = { name: '评审', persona: '', profile: 'A', permission: 'read', join: true, auto: true } as const;
     store.update({ savedMembers: [member, { ...member, profile: 'B' }, { ...member, name: '' }, { ...member, name: '测试', permission: 'root' as 'read' }] });
     const kept = new SettingsStore(file).get().savedMembers;
     expect(kept).toEqual([member, { ...member, name: '测试', permission: 'read' }]);

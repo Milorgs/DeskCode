@@ -83,8 +83,6 @@ export interface SavedMember {
   profile: string;
   permission: MemberPermission;
   join: boolean;
-  review: boolean;
-  autofix: boolean;
   auto: boolean;
 }
 

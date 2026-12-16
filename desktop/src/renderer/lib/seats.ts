@@ -17,11 +17,10 @@ export interface Seat {
 }
 
 export const SEAT_LIMIT = 8;
-export const ROLES: { id: 'architect' | 'reviewer' | 'tester' | 'product'; permission: MemberPermission }[] = [
+export const ROLES: { id: 'architect' | 'product' | 'tester'; permission: MemberPermission }[] = [
   { id: 'architect', permission: 'read' },
-  { id: 'reviewer', permission: 'read' },
+  { id: 'product', permission: 'read' },
   { id: 'tester', permission: 'read' },
-  { id: 'product', permission: 'chat' },
 ];
 
 export function isNew(seat: Seat): boolean {

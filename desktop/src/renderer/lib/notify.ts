@@ -1,5 +1,5 @@
 // Which events deserve a desktop notification, and what it says.
-import type { StreamEvent, Verdict } from '../../shared/protocol';
+import type { StreamEvent } from '../../shared/protocol';
 import type { Translate } from '../i18n';
 import type { SessionView } from '../state/events';
 
@@ -13,12 +13,6 @@ function firstLine(text: string, max = 160): string {
   return line.length > max ? `${line.slice(0, max - 1)}…` : line.trim();
 }
 
-/** What the last review of the turn that just ended said, if anyone reviewed it. */
-function lastVerdict(view: SessionView | undefined): Verdict | undefined {
-  const item = view?.items.findLast((entry) => entry.type === 'user' || (entry.type === 'assistant' && !!entry.verdict));
-  return item?.type === 'assistant' ? item.verdict : undefined;
-}
-
 /**
  * The notification for an event: a turn that ended (except one the user
  * stopped) or an approval to give. Null for everything else.
@@ -28,12 +22,8 @@ export function noticeFor(event: StreamEvent, view: SessionView | undefined, t: 
   const title = view?.summary.title || t('app.name');
   const str = (value: unknown) => (typeof value === 'string' ? value : '');
   if (event.event === 'turn_done') {
-    // Sent back by a review: the work goes on, so there is nothing to say yet.
-    if (data.fix_round) return null;
     switch (data.status) {
       case 'completed': {
-        const verdict = lastVerdict(view);
-        if (verdict) return { title, body: t(verdict === 'pass' ? 'notify.reviewPassed' : 'notify.reviewChanges') };
         const table = view?.items.findLast((item) => item.type === 'discussion' || item.type === 'user');
         return { title, body: t(table?.type === 'discussion' ? 'notify.discussed' : 'notify.done') };
       }

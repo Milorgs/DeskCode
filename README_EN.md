@@ -19,7 +19,7 @@
 
 ## What sets it apart
 
-**Desktop: several AIs discuss together.** Press Discuss next to the composer and seat two to eight members, each on any provider's model and with its own role. They first speak independently and at the same time, then answer each other, and DeskCode closes with a conclusion, what they agree and disagree on, and next steps. One click starts the work. Afterwards another AI can review the changes and send them back until they pass.
+**Desktop: several AIs discuss together.** Press Discuss next to the composer and seat two to eight members, each on any provider's model and with its own role. They first speak independently and at the same time, then answer each other, and DeskCode closes with a conclusion, what they agree and disagree on, and next steps. One click starts the work. The members stay in the conversation and answer whenever you `@` them.
 
 **Command line: several tasks at once.** Type one line in a conversation. Each task runs in its own Git worktree and is merged back when done; `/undo` reverts them together:
 
@@ -29,9 +29,6 @@
 
 Both share model configurations and conversation history, on Linux, Windows and macOS. The first launch points out the essentials in a few steps you can skip.
 
-<p align="center">
-  <img src="docs/assets/desktop-review.png" width="880" alt="Another AI reviews the changes and sends them back" />
-</p>
 <p align="center">
   <img src="docs/assets/terminal-parallel.png" width="880" alt="Three tasks finishing in parallel in the terminal" />
 </p>
@@ -51,7 +48,7 @@ Both share model configurations and conversation history, on Linux, Windows and 
 - **Writable Parallel Subagents & Git Worktree Isolation**: `delegate_task` and `subagent_output` launch up to 4 concurrent subagents (supporting `.deskcode/agents/*.md`, `.claude/agents/*.md`, and plugin `agents/*.md` custom roles) in isolated `git worktree` branches (`desk/<agent>-<id>`), editing code and running tests in parallel before merging cleanly.
 - **Native VS Code Extension, ACP IDEs, Skills/Plugins, GitHub Action & Python SDK**: Ships a native [VS Code extension](editors/vscode/README.md) (`.vsix`) alongside built-in `desk acp` for **Zed** and **JetBrains IDEs**; supports `SKILL.md` skills and `desk plugin` (compatible with Claude Code plugin bundles and `PreToolUse` / `PostToolUse` hooks); includes an official [GitHub Action](action/README.md) (`Milorgs/DeskCode/action@main`) and zero-dependency [Python SDK](sdk/python/README.md) (`deskcode`).
 - **`desk serve` Shared-Session Daemon, Complete MCP (with OAuth) & Native Notifications**: `desk serve` hosts a multi-client HTTP + SSE daemon with a built-in responsive **Web Console**, allowing terminals (`desk attach`), browsers, and Python SDK `DeskServeClient` to share live sessions and approve actions remotely; supports native desktop notifications (`--notify` / `/notify`) and full `stdio` + `Streamable HTTP` **MCP** (`tools`, `resources`, `prompts`, and `desk mcp auth` **OAuth 2.0 + S256 PKCE** with automatic token refresh).
-- **DeskCode Desktop Graphical Client (Linux / Windows / macOS)**: usable on its own, with its own `desk` engine and model setup on first launch, while sharing model configurations, conversation history and MCP settings with the terminal. Discussions between several AIs, members and change reviews, sessions by workspace, inline approvals, unified / side-by-side diffs, a built-in terminal, search in and across conversations, file drops, `/rewind` and a command palette; light and dark themes, Chinese and English. See [`desktop/README.md`](desktop/README.md) (in Chinese).
+- **DeskCode Desktop Graphical Client (Linux / Windows / macOS)**: usable on its own, with its own `desk` engine and model setup on first launch, while sharing model configurations, conversation history and MCP settings with the terminal. Discussions between several AIs, members that stay in the conversation, sessions by workspace, inline approvals, unified / side-by-side diffs, a built-in terminal, search in and across conversations, file drops, `/rewind` and a command palette; light and dark themes, Chinese and English. See [`desktop/README.md`](desktop/README.md) (in Chinese).
 
 ---
 

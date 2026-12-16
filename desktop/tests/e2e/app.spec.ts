@@ -621,15 +621,14 @@ test('invites other AIs into the conversation', async () => {
   await expect(page.getByTestId('drawer')).toHaveAttribute('data-tab', 'members');
   const panel = page.getByTestId('members-panel');
   await expect(panel.getByTestId('member-main')).toContainText('DeskCode');
-  // A reviewer from the ready-made roles.
+  // One from the ready-made roles, under a name of our own.
   await panel.getByTestId('member-add').click();
   const form = panel.getByTestId('member-form');
-  await form.getByTestId('member-role-reviewer').click();
-  await expect(form.getByTestId('member-name')).toHaveValue('评审');
-  await expect(form.getByTestId('member-persona')).toHaveValue(/代码评审/);
+  await form.getByTestId('member-role-architect').click();
+  await expect(form.getByTestId('member-name')).toHaveValue('架构师');
+  await form.getByTestId('member-name').fill('评审');
+  await expect(form.getByTestId('member-persona')).toHaveValue(/整体设计/);
   await expect(form.getByTestId('member-permission-read')).toHaveAttribute('aria-checked', 'true');
-  // A reviewer speaks about changes unless told otherwise.
-  await expect(form.getByTestId('member-when-review')).toHaveAttribute('aria-checked', 'true');
   await form.getByTestId('member-when-always').click();
   await shot('20-member-form');
   await form.getByTestId('member-save').click();
@@ -750,37 +749,6 @@ test('lets several AIs discuss a question and goes on from the conclusion', asyn
   await turnDone();
   await expect(page.getByTestId('user-message').last()).toContainText('按讨论的结论开始做');
   await expect(page.getByTestId('follow-conclusion')).toHaveCount(0);
-});
-
-test('has changes reviewed, and a review can send DeskCode back', async () => {
-  for (const file of ['demo.py', 'notes.md']) fs.rmSync(path.join(dirs.work, file), { force: true });
-  await page.getByTestId('mode-pill').click();
-  await page.getByTestId('mode-full').click();
-  await send('edit 写一个 demo.py review-fix');
-  await turnDone();
-  // Offered under the turn that changed a file: any model, or a member.
-  await page.getByTestId('turn-changes').last().getByTestId('review-ask').click();
-  await page.getByTestId('review-always').click();
-  await markTurn();
-  await page.getByTestId('review-model').first().click();
-  await turnDone();
-  const review = page.getByTestId('review').last();
-  await expect(review).toHaveAttribute('data-verdict', 'changes');
-  await expect(review).toContainText('补一份 notes.md');
-  await expect(review).not.toContainText('结论：');
-  await shot('31-review');
-  // The reviewer stays on, and now sends the work back by itself.
-  await page.getByTestId('open-members').click();
-  await expect(memberCard('评审').getByTestId('member-when-review')).toHaveAttribute('aria-checked', 'true');
-  await page.getByTestId('drawer-close').click();
-  await markTurn();
-  await review.getByTestId('review-apply').click();
-  await turnDone();
-  await expect(page.getByTestId('review').last()).toHaveAttribute('data-verdict', 'pass');
-  expect(fs.existsSync(path.join(dirs.work, 'notes.md'))).toBe(true);
-  await expect(page.getByTestId('review-apply')).toHaveCount(0);
-  await page.getByTestId('mode-pill').click();
-  await page.getByTestId('mode-ask').click();
 });
 
 test('keeps members for later conversations', async () => {

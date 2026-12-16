@@ -4,7 +4,7 @@
 - 三个模型名 demo-a、demo-b、demo-c，同一个问题各有各的看法；
 - 讨论：第一轮各自发言，第二轮互相回应，最后由主 AI 给出结论；
 - 动手：读文件、改 src/login.py 和它的测试、运行测试；
-- 审核：第一次指出一个真实存在的漏洞，改完之后通过；
+- 点名：被 @ 到的成员回答一个追问；
 - /parallel 的每一条任务各写各的文件。
 
 用法：python3 -I tools/demo_model.py <端口文件> [每个字的秒数] [开口前等待的倍数]
@@ -13,7 +13,6 @@ import hashlib
 import json
 import re
 import sys
-import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
@@ -35,7 +34,7 @@ def login(name, password):
     return secrets.token_hex(16)
 '''
 
-LOGIN_V1 = '''"""登录：检查密码，发会话令牌；连续失败会暂时锁住。"""
+LOGIN_NEW = '''"""登录：检查密码，发会话令牌；连续失败会暂时锁住。"""
 import hashlib
 import secrets
 import time
@@ -47,28 +46,6 @@ WINDOW = 300
 _failures = {}
 
 
-def locked(name, now=None):
-    now = time.time() if now is None else now
-    recent = [at for at in _failures.get(name, []) if now - at < WINDOW]
-    return len(recent) >= LIMIT
-
-
-def login(name, password, now=None):
-    now = time.time() if now is None else now
-    if locked(name, now):
-        return None
-    digest = hashlib.sha256(password.encode()).hexdigest()
-    if USERS.get(name) != digest:
-        _failures.setdefault(name, []).append(now)
-        return None
-    _failures.pop(name, None)
-    return secrets.token_hex(16)
-'''
-
-LOGIN_V2 = LOGIN_V1.replace('''_failures = {}
-''', '''_failures = {}
-
-
 def _recent(name, now):
     """五分钟内的失败时间；顺便丢掉更早的，字典不会越积越大。"""
     recent = [at for at in _failures.get(name, []) if now - at < WINDOW]
@@ -77,12 +54,24 @@ def _recent(name, now):
     else:
         _failures.pop(name, None)
     return recent
-''').replace('''    recent = [at for at in _failures.get(name, []) if now - at < WINDOW]
-    return len(recent) >= LIMIT
-''', '''    return len(_recent(name, now)) >= LIMIT
-''').replace('''    if USERS.get(name) != digest:
-        _failures''', '''    if not secrets.compare_digest(USERS.get(name, ""), digest):
-        _failures''')
+
+
+def locked(name, now=None):
+    now = time.time() if now is None else now
+    return len(_recent(name, now)) >= LIMIT
+
+
+def login(name, password, now=None):
+    now = time.time() if now is None else now
+    if locked(name, now):
+        return None
+    digest = hashlib.sha256(password.encode()).hexdigest()
+    if not secrets.compare_digest(USERS.get(name, ""), digest):
+        _failures.setdefault(name, []).append(now)
+        return None
+    _failures.pop(name, None)
+    return secrets.token_hex(16)
+'''
 
 TEST_LOGIN = '''import unittest
 
@@ -114,12 +103,7 @@ CONCLUSION = (
     "### 分歧\n没有。提示语留到下一步。\n\n"
     "### 下一步\n1. 修改 `src/login.py`\n2. 给锁定和恢复补测试\n3. 跑一遍测试\n"
 )
-REVIEW_CHANGES = (
-    "结论：需要修改\n\n"
-    "1. `src/login.py` 的 `_failures` 只增不减：过期的失败记录一直留着，长期运行会越积越多。查询时顺手丢掉窗口之外的记录。\n"
-    "2. 讨论里说好的固定时间比较没有做，`USERS.get(name) != digest` 还在。改用 `secrets.compare_digest`。"
-)
-REVIEW_PASS = "结论：通过\n\n过期记录会在查询时清掉，摘要比较也改成了固定时间。测试覆盖了锁定和恢复两种情况。"
+FOLLOW_UP = "锁住时显示「尝试次数过多，请 5 分钟后再试」就够了。\n\n不要写「这个账号已锁定」，那等于告诉别人账号存在。"
 
 PARALLEL = {
     "README": ("README.md", "# 登录示例\n\n## 运行\n\n```sh\nPYTHONPATH=src python3 -m unittest discover -s tests\n```\n\n连续输错 5 次密码会锁定五分钟。\n", "补上了运行方式和锁定规则。"),
@@ -141,12 +125,6 @@ def text_of(message):
 
 def tool(name, **arguments):
     return {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}
-
-
-class Story:
-    """剧本走到哪里了：审核过几次。"""
-    lock = threading.Lock()
-    reviews = 0
 
 
 def steps_done(messages):
@@ -176,31 +154,20 @@ def answer(request):
         return OPENING.get(model, OPENING["demo-a"]), None
     if "讨论进入第" in latest or "of the discussion" in latest:
         return SECOND.get(model, SECOND["demo-a"]), None
-    if "「结论：通过」" in system or "“Verdict: pass”" in system:
-        if steps_done(messages) == 0 and request.get("tools"):
-            return None, tool("read_file", path="src/login.py")
-        with Story.lock:
-            Story.reviews += 1
-            first = Story.reviews == 1
-        return (REVIEW_CHANGES if first else REVIEW_PASS), None
+    if "受邀加入这段对话" in system or "invited into this conversation" in system:
+        return FOLLOW_UP, None
     if "coding subagent" in latest or "coding subagent" in everything:
         task = latest if "Task:" in latest else everything
         for word, (path, content, closing) in PARALLEL.items():
             if word in task.split("Task:")[-1]:
                 return work(messages, [tool("list_files", path="."), tool("write_file", path=path, content=content, expected_sha256=None)], closing)
-    if "审核意见修改" in latest:
-        return work(messages, [
-            tool("read_file", path="src/login.py"),
-            tool("write_file", path="src/login.py", content=LOGIN_V2, expected_sha256=digest(LOGIN_V1)),
-            tool("run_shell", command=RUN_TESTS),
-        ], "两处都改好了：\n\n- 查询失败次数时会丢掉窗口之外的记录，字典不会再越积越大\n- 摘要比较换成了 `secrets.compare_digest`\n\n测试通过。")
     if "按讨论的结论" in latest:
         return work(messages, [
             tool("read_file", path="src/login.py"),
-            tool("write_file", path="src/login.py", content=LOGIN_V1, expected_sha256=digest(LOGIN_OLD)),
+            tool("write_file", path="src/login.py", content=LOGIN_NEW, expected_sha256=digest(LOGIN_OLD)),
             tool("write_file", path="tests/test_login.py", content=TEST_LOGIN, expected_sha256=None),
             tool("run_shell", command=RUN_TESTS),
-        ], "按结论做好了：\n\n- `login()` 按账号计数，五分钟内失败 5 次就锁住\n- `locked()` 单独成函数，界面可以直接问\n- 新增一条测试，覆盖锁定和自动恢复\n\n测试通过。")
+        ], "按结论做好了：\n\n- `login()` 按账号计数，五分钟内失败 5 次就锁住\n- `locked()` 单独成函数，界面可以直接问\n- 比较摘要换成了 `secrets.compare_digest`，过期记录会自动清掉\n- 新增一条测试，覆盖锁定和自动恢复\n\n测试通过。")
     return "好的，我看过了。这个项目有一个登录模块 `src/login.py`，你可以直接说要改什么。", None
 
 

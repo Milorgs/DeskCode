@@ -19,7 +19,7 @@
 
 ## 两个特点
 
-**桌面端：叫几个 AI 一起讨论。** 点输入框旁的「讨论」，选两到八位成员，每位可以用不同厂商的模型、有自己的身份。大家先同时独立发言，再互相回应，最后由 DeskCode 整理成结论、共识、分歧和下一步，点「按结论开始做」就动手。改完还可以请另一个 AI 审核，它认为有问题就打回去继续改。
+**桌面端：叫几个 AI 一起讨论。** 点输入框旁的「讨论」，选两到八位成员，每位可以用不同厂商的模型、有自己的身份。大家先同时独立发言，再互相回应，最后由 DeskCode 整理成结论、共识、分歧和下一步，点「按结论开始做」就动手。讨论过的成员留在对话里，之后 `@` 到谁谁回答。
 
 **命令行：几件事同时做。** 在对话里输入一行，每个任务在自己的 Git worktree 里进行，互不干扰，做完合并回工作区，`/undo` 可以一起撤回：
 
@@ -29,9 +29,6 @@
 
 两边共用模型配置和对话历史，Linux、Windows、macOS 都能用。第一次打开会有一份很短的指引，随时可以跳过。
 
-<p align="center">
-  <img src="docs/assets/desktop-review.png" width="880" alt="另一个 AI 审核改动并打回修改" />
-</p>
 <p align="center">
   <img src="docs/assets/terminal-parallel.png" width="880" alt="终端里三个任务并行完成" />
 </p>
@@ -51,7 +48,7 @@
 - **可写并行子代理与 Git Worktree 隔离**：通过 `delegate_task` + `subagent_output` 可并发启动最多 4 个独立子代理（支持 `.deskcode/agents/*.md`、`.claude/agents/*.md` 与插件 `agents/*.md` 自定义角色），在各自临时 `git worktree` 分支（`desk/<agent>-<id>`）中并行改代码跑测试，完成后零冲突合并回主分支。
 - **IDE 原生扩展（VS Code + ACP）、Skills/插件生态、GitHub Action 与 Python SDK**：提供 [VS Code 原生扩展](editors/vscode/README.md)（`.vsix`）以及内置 `desk acp` 直连 **Zed** 与 **JetBrains IDEs**；支持 `SKILL.md` 技能与 `desk plugin` 插件管理器（兼容 Claude Code 插件包与 `PreToolUse` / `PostToolUse` 钩子）；随附官方 [GitHub Action](action/README.md)（`Milorgs/DeskCode/action@main`）与零依赖 [Python SDK](sdk/python/README.md)（`deskcode`）。
 - **`desk serve` 多端共享守护进程、全协议 MCP（含 OAuth）与系统通知**：`desk serve` 启动本地 HTTP + SSE 守护服务与内置响应式 **Web 控制台**，终端 `desk attach`、浏览器与 Python SDK `DeskServeClient` 可同时挂载并远程审批同一个实时会话；后台对话完成或待批准支持原生桌面通知（`--notify` / `/notify`）；完整支持本地 `stdio` 与远程 `Streamable HTTP` **MCP 服务**（含 `tools`、`resources`、`prompts` 与 `desk mcp auth` **OAuth 2.0 + S256 PKCE** 自动续期）。
-- **DeskCode Desktop 图形客户端（Linux / Windows / macOS）**：与命令行版各自独立可用，自带 `desk` 引擎，首次打开就能在界面里添加模型；两边共用模型配置、对话历史和 MCP 设置。支持多 AI 讨论、成员与改动审核、按工作区排列的会话、内联审批、统一 / 并排 diff、内置终端、对话内查找与全文搜索、拖入文件、`/rewind` 回退和命令面板；深浅主题、中英文界面。详见 [`desktop/README.md`](desktop/README.md)。
+- **DeskCode Desktop 图形客户端（Linux / Windows / macOS）**：与命令行版各自独立可用，自带 `desk` 引擎，首次打开就能在界面里添加模型；两边共用模型配置、对话历史和 MCP 设置。支持多 AI 讨论、常驻成员、按工作区排列的会话、内联审批、统一 / 并排 diff、内置终端、对话内查找与全文搜索、拖入文件、`/rewind` 回退和命令面板；深浅主题、中英文界面。详见 [`desktop/README.md`](desktop/README.md)。
 
 ---
 

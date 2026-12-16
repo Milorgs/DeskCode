@@ -605,55 +605,6 @@ export async function followConclusion(): Promise<void> {
   await sendPrompt(t('discussion.goPrompt'), []);
 }
 
-/**
- * Has changes reviewed: those of a turn, of the whole conversation
- * ("session") or everything uncommitted ("git"). By a member, or by a new
- * reviewer with the given model, who can stay on for every later change.
- */
-export async function requestReview(scope: string, by: { member: string } | { profile: string; always: boolean }): Promise<boolean> {
-  const id = await ensureSession();
-  if (!id) return false;
-  const members = get().sessions[id]?.summary.members ?? [];
-  let name: string;
-  if ('member' in by) {
-    const member = members.find((item) => item.id === by.member);
-    if (!member) return false;
-    name = member.name;
-  } else {
-    name = t('members.role.reviewer');
-    // Someone called that is here already: it reviews, with the model asked for.
-    const here = members.find((item) => item.name.toLowerCase() === name.toLowerCase());
-    if (here) {
-      const failure = await updateMember(here.id, { profile: by.profile, review: true, join: by.always || here.join });
-      if (failure) {
-        toast('error', failure);
-        return false;
-      }
-      return sendPrompt(`@${here.name} ${t(reviewAsk(scope))}`, [], { review: scope });
-    }
-    const added = await window.desk.addMember(id, {
-      name,
-      profile: by.profile,
-      persona: t('members.role.reviewer.persona'),
-      permission: 'read',
-      join: by.always,
-      review: true,
-    });
-    if (!report(added)) return false;
-    joinMember(id, added.data.member);
-  }
-  return sendPrompt(`@${name} ${t(reviewAsk(scope))}`, [], { review: scope });
-}
-
-function reviewAsk(scope: string): MessageKey {
-  return scope === 'git' ? 'review.askGit' : scope === 'session' ? 'review.askSession' : 'review.askTurn';
-}
-
-/** DeskCode makes the changes a review asked for. */
-export async function applyReview(name: string): Promise<void> {
-  await sendPrompt(t('review.applyPrompt', { name }), []);
-}
-
 function patchSummary(id: string, patch: Partial<SessionSummary>): void {
   set((state) => {
     const view = state.sessions[id];

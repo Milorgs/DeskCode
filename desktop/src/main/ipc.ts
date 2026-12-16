@@ -118,10 +118,9 @@ function memberInput(value: unknown): Record<string, unknown> {
     if (!(MEMBER_PERMISSIONS as readonly unknown[]).includes(input.permission)) throw new BadArgument('permission');
     body.permission = input.permission;
   }
-  for (const flag of ['join', 'review', 'autofix'] as const) {
-    if (input[flag] === undefined) continue;
-    if (typeof input[flag] !== 'boolean') throw new BadArgument(flag);
-    body[flag] = input[flag];
+  if (input.join !== undefined) {
+    if (typeof input.join !== 'boolean') throw new BadArgument('join');
+    body.join = input.join;
   }
   return body;
 }
@@ -133,11 +132,6 @@ function promptOptions(value: unknown): Record<string, unknown> {
   const body: Record<string, unknown> = {};
   const chosen = mode(input.mode);
   if (chosen) body.mode = chosen;
-  if (input.review !== undefined) {
-    const review = text(input.review, 64);
-    if (!/^[A-Za-z0-9_-]+$/.test(review)) throw new BadArgument('review');
-    body.review = review;
-  }
   if (input.discuss !== undefined) {
     const discuss = record(input.discuss);
     if (!Array.isArray(discuss.members) || discuss.members.length > 8) throw new BadArgument('discussion members');

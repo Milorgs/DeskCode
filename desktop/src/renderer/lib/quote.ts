@@ -4,7 +4,7 @@
 /** Quotes past this many characters are cut; the reply stays in the thread. */
 export const QUOTE_LIMIT = 4000;
 
-/** The text as a Markdown block quote, after an optional header line ("评审 说："). */
+/** The text as a Markdown block quote, after an optional header line ("架构师 说："). */
 export function quoteText(text: string, header?: string): string {
   let body = text.trim();
   if (body.length > QUOTE_LIMIT) body = `${body.slice(0, QUOTE_LIMIT).trimEnd()}…`;
