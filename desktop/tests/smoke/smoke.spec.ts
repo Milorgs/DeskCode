@@ -140,12 +140,16 @@ test('lets several AIs discuss', async () => {
   await get('composer-input').press('Enter');
   await expect(get('discussion')).toHaveAttribute('data-status', 'done', { timeout: 60_000 });
   await expect(get('discussion').getByTestId('statement')).toHaveCount(6);
+  // One folder is one workspace, however the system writes its path.
+  await expect(get('workspace')).toHaveCount(1);
   await shot('discussion');
 });
 
 test('runs a shell in the project', async () => {
   await get('open-terminal').click();
   await expect(get('terminal-panel')).toHaveAttribute('data-state', 'running', { timeout: 30_000 });
+  // The conversation keeps showing its end beside the panel.
+  await expect(get('scroll-bottom')).toHaveCount(0);
   await get('terminal').click();
   await page.keyboard.type(`echo deskcode-${'smoke'}`);
   await page.keyboard.press('Enter');

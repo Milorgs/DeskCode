@@ -4958,10 +4958,9 @@ static void test_terminal_tour(){
         return child;
     };
     auto finish=[](pid_t child,int master){
+        // Reads on while it ends: macOS keeps a process until its terminal's output is taken.
         kill(child,SIGTERM);
-        int status=0;
-        waitpid(child,&status,0);
-        close(master);
+        reap_pty(master,child);
     };
     int master=-1;
     std::string output;

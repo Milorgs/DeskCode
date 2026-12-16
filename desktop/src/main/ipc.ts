@@ -23,7 +23,7 @@ import { DISCUSSION_ROUNDS, MEMBER_PERMISSIONS, MODES, type Mode, type PromptAtt
 import type { Daemon } from './daemon';
 import { TerminalManager } from './pty';
 import { EventBatcher, SessionStream } from './sse';
-import type { SettingsStore } from './settings';
+import { plainPath, type SettingsStore } from './settings';
 import { buildTime, checkForUpdate } from './update';
 
 class BadArgument extends Error {}
@@ -427,8 +427,8 @@ export class Backend {
       case 'platform':
         return {
           os: process.platform,
-          home: os.homedir(),
-          configDir: path.join(process.env.XDG_CONFIG_HOME || (process.platform === 'win32' && process.env.LOCALAPPDATA) || path.join(os.homedir(), '.config'), 'desk-agent'),
+          home: plainPath(os.homedir()),
+          configDir: plainPath(path.join(process.env.XDG_CONFIG_HOME || (process.platform === 'win32' && process.env.LOCALAPPDATA) || path.join(os.homedir(), '.config'), 'desk-agent')),
           user: userName(),
           wayland: process.platform === 'linux' && !!process.env.WAYLAND_DISPLAY && this.settings.platform() !== 'x11',
           version: app.getVersion(),
@@ -501,7 +501,7 @@ export class Backend {
     const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
     const dir = result.canceled ? null : result.filePaths[0] ?? null;
     if (dir) this.settings.addWorkspace(dir);
-    return dir;
+    return dir && plainPath(dir);
   }
 
   private subscribe(id: string, afterEventId: number | null): Promise<void> {

@@ -118,6 +118,11 @@ function authorName(item: TimelineItem): string {
   return 'authorName' in item && item.authorName ? item.authorName : '';
 }
 
+/** Changes whenever the conversation is laid out anew. */
+function shapeOf(element: HTMLElement | null): string {
+  return element ? `${element.scrollHeight} ${element.clientHeight} ${element.clientWidth}` : '';
+}
+
 /** Space between neighbours: more before a new turn, less between tool rows. */
 function gap(prev: TimelineItem | undefined, item: TimelineItem): string {
   if (!prev) return '';
@@ -134,6 +139,9 @@ export function Thread({ view }: { view: SessionView }) {
   const content = useRef<HTMLDivElement>(null);
   const [pinned, setPinned] = useState(true);
   const pinnedRef = useRef(true);
+  const shape = useRef('');
+  const hand = useRef(-1000);
+  const touched = () => (hand.current = performance.now());
   const blocks = useMemo(() => groupTimeline(view.items), [view.items]);
 
   // Follow new output while the view is at the bottom, and stay there when
@@ -142,6 +150,7 @@ export function Thread({ view }: { view: SessionView }) {
     if (!content.current || !scroller.current) return;
     const observer = new ResizeObserver(() => {
       if (pinnedRef.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+      shape.current = shapeOf(scroller.current);
     });
     observer.observe(content.current);
     observer.observe(scroller.current);
@@ -170,6 +179,14 @@ export function Thread({ view }: { view: SessionView }) {
     const element = scroller.current;
     if (!element) return;
     const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
+    // Text that reflows can move the view before the observer above sees it.
+    // Only a reader's own hand takes the view away from the end.
+    const now = shapeOf(element);
+    if (!atBottom && pinnedRef.current && now !== shape.current && performance.now() - hand.current > 400) {
+      shape.current = now;
+      element.scrollTop = element.scrollHeight;
+      return;
+    }
     pinnedRef.current = atBottom;
     if (atBottom !== pinned) setPinned(atBottom);
   };
@@ -186,7 +203,7 @@ export function Thread({ view }: { view: SessionView }) {
   return (
     <div className="relative min-h-0 flex-1">
       {/* At the bottom, the browser must not hold on to what was in view: its own scrolling would look like the reader's. */}
-      <div ref={scroller} onScroll={onScroll} className="h-full overflow-y-auto" style={{ overflowAnchor: pinned ? 'none' : 'auto' }} data-testid="thread">
+      <div ref={scroller} onScroll={onScroll} onWheel={touched} onTouchMove={touched} onPointerDown={touched} onPointerMove={(event) => event.buttons && touched()} onKeyDown={touched} className="h-full overflow-y-auto" style={{ overflowAnchor: pinned ? 'none' : 'auto' }} data-testid="thread">
         <div ref={content} className="mx-auto w-full max-w-3xl px-6 pt-6 pb-10">
           {view.items.length === 0 && view.queue.length === 0 && (
             <div className="pt-[18vh] text-center text-muted">

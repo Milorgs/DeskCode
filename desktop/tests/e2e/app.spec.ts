@@ -863,6 +863,15 @@ test('stays at the end of the conversation when the space around it changes', as
     const box = element as unknown as { scrollHeight: number; scrollTop: number; clientHeight: number };
     return Math.round(box.scrollHeight - box.scrollTop - box.clientHeight);
   });
+  // A discussion lays its cards out anew beside a panel, so its height changes more than once.
+  await page.getByTestId('session-row').filter({ hasText: '缓存要不要加过期时间' }).first().click();
+  await expect.poll(below).toBeLessThan(4);
+  await page.getByTestId('open-terminal').click();
+  await expect(page.getByTestId('terminal-panel')).toBeVisible();
+  await page.waitForTimeout(400);
+  expect(await below()).toBeLessThan(4);
+  await expect(page.getByTestId('scroll-bottom')).toHaveCount(0);
+  await page.getByTestId('drawer-close').click();
   await page.getByTestId('session-row').filter({ hasText: 'markdown 介绍一下项目' }).first().click();
   await expect.poll(below).toBeLessThan(4);
   await page.getByTestId('open-terminal').click();

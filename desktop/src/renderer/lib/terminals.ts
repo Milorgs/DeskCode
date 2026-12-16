@@ -9,7 +9,7 @@ import { t } from '../state/store';
 import { setTerminalStatus, useUi } from '../state/ui';
 import { terminalPassesThrough } from './shortcuts';
 
-const FONT = "'JetBrains Mono', 'Hack', 'Noto Sans Mono', 'DejaVu Sans Mono', 'Noto Sans Mono CJK SC', monospace";
+const FONT = "'JetBrains Mono', 'SF Mono', Menlo, 'Cascadia Mono', Consolas, Hack, 'Noto Sans Mono', 'DejaVu Sans Mono', 'Noto Sans Mono CJK SC', monospace";
 
 const DARK: ITheme = {
   background: '#151517',

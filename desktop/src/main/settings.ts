@@ -42,9 +42,14 @@ function oneOf<T extends string>(value: unknown, allowed: readonly T[], fallback
   return typeof value === 'string' && (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
 }
 
+/** A path the way desk writes it: forward slashes on Windows too, so one folder has one name. */
+export function plainPath(value: string, platform: string = process.platform): string {
+  return platform === 'win32' ? value.replace(/\\/g, '/') : value;
+}
+
 function cleanPath(value: unknown): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > 4096 || value.includes('\0')) return '';
-  return path.isAbsolute(value) ? path.normalize(value) : '';
+  return path.isAbsolute(value) ? plainPath(path.normalize(value)) : '';
 }
 
 /** http(s) origin of a desk serve address, or '' when it is not one. */

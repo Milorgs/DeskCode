@@ -34,3 +34,11 @@ describe('the shell of a terminal on Windows', () => {
     expect(pickShell(env, () => false, undefined, 'win32')).toBe(env.ComSpec);
   });
 });
+
+describe('paths', () => {
+  it('writes Windows folders the way desk does', async () => {
+    const { plainPath } = await import('../../../src/main/settings');
+    expect(plainPath('C:\\Users\\ada\\my project', 'win32')).toBe('C:/Users/ada/my project');
+    expect(plainPath('/home/ada/a\\b', 'linux')).toBe('/home/ada/a\\b');
+  });
+});
