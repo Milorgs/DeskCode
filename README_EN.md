@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="desktop/resources/icon.svg" width="96" alt="" />
+</p>
+
 # DeskCode
 
 **Native C++20 cross-platform terminal & desktop AI coding assistant** — combining verified atomic file editing, Linux Landlock-sandboxed shell execution, multimodal desktop accessibility automation, native OpenAI & Anthropic streaming, and MCP tools.
@@ -10,10 +14,26 @@
 [简体中文](README.md) | English
 
 <p align="center">
-  <img src="docs/assets/deskcode-terminal.svg" width="880" alt="DeskCode parallel Git worktree subagents & live LSP diagnostics demo" />
+  <img src="docs/assets/desktop-discussion.png" width="880" alt="DeskCode Desktop: three AIs discussing one question at the same time" />
+</p>
+
+## What sets it apart
+
+**Desktop: several AIs discuss together.** Press Discuss next to the composer and seat two to eight members, each on any provider's model and with its own role. They first speak independently and at the same time, then answer each other, and DeskCode closes with a conclusion, what they agree and disagree on, and next steps. One click starts the work. Afterwards another AI can review the changes and send them back until they pass.
+
+**Command line: several tasks at once.** Type one line in a conversation. Each task runs in its own Git worktree and is merged back when done; `/undo` reverts them together:
+
+```text
+/parallel add login tests @deepseek | write the README @kimi | add type hints
+```
+
+Both share model configurations and conversation history, on Linux, Windows and macOS. The first launch points out the essentials in a few steps you can skip.
+
+<p align="center">
+  <img src="docs/assets/desktop-review.png" width="880" alt="Another AI reviews the changes and sends them back" />
 </p>
 <p align="center">
-  <img src="docs/assets/deskcode-gui.svg" width="880" alt="DeskCode native cross-platform desktop GUI accessibility automation demo" />
+  <img src="docs/assets/terminal-parallel.png" width="880" alt="Three tasks finishing in parallel in the terminal" />
 </p>
 
 ---
@@ -31,7 +51,7 @@
 - **Writable Parallel Subagents & Git Worktree Isolation**: `delegate_task` and `subagent_output` launch up to 4 concurrent subagents (supporting `.deskcode/agents/*.md`, `.claude/agents/*.md`, and plugin `agents/*.md` custom roles) in isolated `git worktree` branches (`desk/<agent>-<id>`), editing code and running tests in parallel before merging cleanly.
 - **Native VS Code Extension, ACP IDEs, Skills/Plugins, GitHub Action & Python SDK**: Ships a native [VS Code extension](editors/vscode/README.md) (`.vsix`) alongside built-in `desk acp` for **Zed** and **JetBrains IDEs**; supports `SKILL.md` skills and `desk plugin` (compatible with Claude Code plugin bundles and `PreToolUse` / `PostToolUse` hooks); includes an official [GitHub Action](action/README.md) (`Milorgs/DeskCode/action@main`) and zero-dependency [Python SDK](sdk/python/README.md) (`deskcode`).
 - **`desk serve` Shared-Session Daemon, Complete MCP (with OAuth) & Native Notifications**: `desk serve` hosts a multi-client HTTP + SSE daemon with a built-in responsive **Web Console**, allowing terminals (`desk attach`), browsers, and Python SDK `DeskServeClient` to share live sessions and approve actions remotely; supports native desktop notifications (`--notify` / `/notify`) and full `stdio` + `Streamable HTTP` **MCP** (`tools`, `resources`, `prompts`, and `desk mcp auth` **OAuth 2.0 + S256 PKCE** with automatic token refresh).
-- **DeskCode Desktop Graphical Client (Linux)**: a desktop app usable on its own, independent of the command line: it ships its own `desk` engine and sets up a model on first launch, while sharing model configurations, conversation history and MCP settings with the terminal. It has sessions and saved conversations by workspace, streaming Markdown and tool cards, inline approvals, a changes panel (unified / side-by-side diffs, Git working tree included), a built-in terminal, session details, `/rewind` and a Ctrl+K command palette; light and dark themes, Chinese and English, native Wayland and Fcitx5 input. See [`desktop/README.md`](desktop/README.md) (in Chinese).
+- **DeskCode Desktop Graphical Client (Linux / Windows / macOS)**: usable on its own, with its own `desk` engine and model setup on first launch, while sharing model configurations, conversation history and MCP settings with the terminal. Discussions between several AIs, members and change reviews, sessions by workspace, inline approvals, unified / side-by-side diffs, a built-in terminal, search in and across conversations, file drops, `/rewind` and a command palette; light and dark themes, Chinese and English. See [`desktop/README.md`](desktop/README.md) (in Chinese).
 
 ---
 
@@ -77,17 +97,26 @@ cd packaging/aur && makepkg -si
 ```
 See [`packaging/README.md`](packaging/README.md) for WinGet and custom tap/bucket maintenance details.
 
-### DeskCode Desktop (Linux Graphical Client)
+### DeskCode Desktop (graphical client)
 
-Install from source into `~/.local` with a menu entry. The app ships its own `desk` engine, so the command-line version is not needed; it does need Node.js 22.12 or later and the C++ dependencies listed under "Building from Source & Testing" below:
+Download from the [latest release](https://github.com/Milorgs/DeskCode/releases/latest). The engine is included; the command-line version is not needed:
+
+| System | File | First launch |
+|---|---|---|
+| Windows 10/11 x64 | `DeskCode-Desktop-<version>-win-x64-setup.exe` (or the portable `.zip`) | Run the installer. It carries no paid code-signing certificate; if SmartScreen steps in, choose More info → Run anyway |
+| macOS 12+ Apple silicon | `DeskCode-Desktop-<version>-mac-arm64.dmg` | Drag it to Applications. The app is not notarized by Apple; if the first launch is blocked, choose Open Anyway in System Settings → Privacy & Security |
+| macOS 12+ Intel | `DeskCode-Desktop-<version>-mac-x64.dmg` | Same as above |
+| Linux x64 | `DeskCode-Desktop-<version>-linux-x86_64.AppImage` | `chmod +x`, then run it |
+
+`SHA256SUMS.txt` on the release page lists every file's checksum. On Linux you can also install from source into `~/.local` with a menu entry, given Node.js 22.12+ and the C++ dependencies below:
 
 ```sh
 git clone https://github.com/Milorgs/DeskCode.git && cd DeskCode
-(cd desktop && npm install)     # desktop dependencies
-make install-desktop            # builds the engine and node-pty for the built-in terminal, installs into ~/.local/share/deskcode-desktop
+(cd desktop && npm install)
+make install-desktop
 ```
 
-Then open "DeskCode Desktop" from the application menu, or run `deskcode-desktop`, and add a model on first launch. To remove it: `desktop/scripts/install-local.sh --uninstall`. The command line and the desktop app install, upgrade and uninstall separately, and share the model configurations and conversation history in `~/.config/desk-agent`. CI also builds an AppImage.
+Remove a source install with `desktop/scripts/install-local.sh --uninstall`.
 
 ---
 
@@ -155,6 +184,7 @@ When adding or editing a model, the confirmation screen shows its context budget
 | `/go [notes]` | Approve the current plan, leave plan mode, and start implementing |
 | `/rewind` | Rewind to before an earlier request: conversation and file changes, or the conversation only |
 | `/cost` · `/price IN OUT [CACHE] [CURRENCY]` | Show tokens split by input / cache hits / output with estimated cost · Set per-million-token prices for the current model (`/price off` clears) |
+| `/parallel task one \| task two @profile` | Run 2–6 tasks at once, each in its own Git worktree, merged into the working tree (uncommitted) when done; a conflicting one keeps its branch `desk/lane-*` |
 | `/bg` (or `Ctrl+B`) | Move the running command to the background without stopping the turn |
 | `/compact` | Summarize long conversation history into a dense continuation brief |
 | `/paste [prompt]` | Attach an image directly from the system clipboard (or press `Ctrl+V`) |

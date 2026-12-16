@@ -1,20 +1,30 @@
 # DeskCode Desktop
 
-DeskCode 的桌面客户端（Electron），目前只支持 Linux。Agent 逻辑都在 C++ 的 `desk serve` 里，这里只负责界面。设计见 [docs/desktop-plan.md](../docs/desktop-plan.md)，与 serve 之间的接口见 [docs/serve-protocol.md](../docs/serve-protocol.md)。
+DeskCode 的桌面客户端（Electron），支持 Linux、Windows 和 macOS。下载与首次打开的方法见仓库根目录的 [README](../README.md)。Agent 逻辑都在 C++ 的 `desk serve` 里，这里只负责界面。设计见 [docs/desktop-plan.md](../docs/desktop-plan.md)，与 serve 之间的接口见 [docs/serve-protocol.md](../docs/serve-protocol.md)。
 
 ## 与命令行版的关系
 
 桌面端和命令行版 `desk` 各自独立可用，就像 Claude 桌面应用和 Claude Code CLI：
 
 - **各装各的**：桌面端自带一份 `desk` 引擎（`resources/bin/desk`），不需要另装命令行版。两边可以分别安装、升级和卸载，版本不必一致。
-- **配置共用**：两边读写同一个 `~/.config/desk-agent`，模型配置、对话历史和 MCP 服务通用。在一边添加的模型，另一边马上能用；在桌面端开的对话，终端里可以接着聊，反过来也一样。同一段对话同一时间只能在一处继续。
+- **配置共用**：两边读写同一个 `~/.config/desk-agent`（Windows 是 `%LOCALAPPDATA%\desk-agent`），模型配置、对话历史和 MCP 服务通用。在一边添加的模型，另一边马上能用；在桌面端开的对话，终端里可以接着聊，反过来也一样。同一段对话同一时间只能在一处继续。
 - **首次使用**：没有模型配置时，桌面端直接显示添加模型的页面，不需要先去终端里配置。
 
 ## 功能
 
 - **开始界面**：新会话打开时，问候语和输入框在页面中间。句子里的工作区可以点开，换到别的工作区或添加新文件夹；输入框下面有几条常用需求（介绍项目、找问题、补测试、审查改动），点一下只填进输入框，改好再发。发出第一条需求后输入框回到底部。
+- **讨论**（Ctrl+Shift+D，或输入框旁的「讨论」）：选 2–8 位成员，把一个问题交给大家。
+  - 第一轮同时独立发言，看不到别人的内容；之后各轮互相回应，默认两轮，最多三轮。
+  - 最后 DeskCode 给出结论、共识、分歧和下一步，可以复制，或点「按结论开始做」。
+  - 讨论只看不改：成员最多读代码，不会改文件或运行命令。
+- **审核**：改过文件的那一轮下面有「请人审核」，选任意模型或成员。结果是「通过」或「需要修改」，后者可以「按意见修改」。评审开启「自动返工」后，会自己让 DeskCode 再改，最多两次。
+- **首次指引**：第一次进入时用指针依次指出五处位置，随时可以跳过；之后在左下角菜单里「重看指引」。
+- **查找**：Ctrl+F 在当前对话里找；Ctrl+K 还会搜索已保存对话的内容。
+- **拖入**：把工作区里的文件拖进窗口变成 `@` 引用，图片变成附件。
+- **草稿**：没发出的文字按对话保存，切换工作区或重开应用都还在。
+- **窄窗口**：窗口变窄时左栏自动收起（Ctrl+B 开合），右侧面板改为盖在对话上。
 - **左栏**：按工作区列出会话和历史对话（终端里用过的也在其中），显示执行中和等待批准的状态。新会话在发出第一条需求或输入 `@` 时才在 serve 上创建。
-- **左下角**：头像、用户名和 desk serve 的连接状态（头像上的圆点：绿色已连接、黄色启动中、红色出错）。点开是用户菜单：设置、模型、快捷键，直接切换主题和语言，退出 DeskCode，以及桌面端和引擎的版本。
+- **左下角**：头像、用户名和 desk serve 的连接状态（头像上的圆点：绿色已连接、黄色启动中、红色出错）。点开是用户菜单：设置、模型、快捷键，直接切换主题和语言，重看指引、检查更新（只在点击时访问 GitHub）、退出 DeskCode，以及桌面端和引擎的版本与构建时间。
 - **消息流**：Markdown 与代码高亮、思考过程、工具卡片（退出码、耗时、增删行数、diff）、探索聚合、子代理卡片、任务清单进度条和内联审批卡（Y 允许 / A 总是允许 / Esc 拒绝，可附理由）。
   - 每条回复下可以 **复制** 原文，或 **引用** 到输入框接着问；最新一条回复的按钮常驻，其余在鼠标移上去时出现。
   - 失败或被停止的最后一轮可以 **重试**，用同一条需求重新发送；带图片的需求放回输入框，需要重新添加图片。
@@ -26,7 +36,8 @@ DeskCode 的桌面客户端（Electron），目前只支持 Linux。Agent 逻辑
   - 详情（Ctrl+Shift+I）：会话信息、上下文占比、词元用量、子代理、MCP 服务和 serve 状态。
 - **成员**：对话里可以加入其他 AI。每位成员有名称、所用模型、身份说明和权限：
   - 权限分三档：只讨论；可查看代码（只读工具）；可修改代码（读写与命令，需要批准的操作照会话的批准模式询问）。
-  - 「加入讨论」开着的成员，在 DeskCode 完成每轮之后依次发言；关着的只在被 `@名称` 点名时发言。
+  - 发言时机三选一：每轮都发言；有文件改动时审核；只在被 `@名称` 点名时发言。
+  - 常用的成员可以「留着以后用」，并设为新对话自动加入。
   - 写了 `@名称` 的需求只请被点名的成员回答；同时写 `@DeskCode`，DeskCode 也一起回答。
   - 加入之后也能随时调整：在成员卡片上直接点权限或模型就能更换；DeskCode 那一行同样可以换模型、改批准模式。
   - 成员的发言带头像和名字，DeskCode 下一轮能看到，可以直接说「按评审的意见改」。
@@ -64,7 +75,7 @@ scripts/install-local.sh        # 或在仓库根目录运行 make install-deskt
 
   「详情」面板的「引擎」一行会标出实际用的是哪一个。
 
-AppImage 由 CI 构建（`.github/workflows/test.yml` 的 `desktop` 任务，配置见 `electron-builder.yml`）。它带着与 Linux 发行包相同的 `desk`，同样不需要另装命令行版。
+三个系统的安装包由 CI 构建（`.github/workflows/test.yml` 的 `desktop`、`desktop-macos`、`desktop-windows` 任务，配置见 `electron-builder.yml`），带着与命令行发行包相同的 `desk`。打包之后 CI 会启动安装包里的应用走一遍 `tests/smoke`。
 
 ### 内置终端与 node-pty
 
@@ -128,7 +139,8 @@ src/renderer/    React 界面
 resources/       图标（含托盘图标 tray.png）与 .desktop 文件
 scripts/         e2e.mjs、build-pty.mjs、install-local.sh
 tests/unit/      vitest
-tests/e2e/       Playwright（Electron + desk serve + 假模型）
+tests/e2e/       Playwright（Electron + desk serve + 假模型，Linux）
+tests/smoke/     同一段短流程，在三个系统上检查打包好的应用
 ```
 
 ## 快捷键
@@ -138,6 +150,9 @@ tests/e2e/       Playwright（Electron + desk serve + 假模型）
 | Ctrl+K | 命令面板 |
 | Ctrl+N | 新建会话 |
 | Ctrl+L | 回到输入框 |
+| Ctrl+Shift+D | 一起讨论 |
+| Ctrl+F | 在对话里查找 |
+| Ctrl+B | 显示或隐藏左栏 |
 | Alt+↑ / Alt+↓ | 上一个 / 下一个会话 |
 | Ctrl+J | 显示或隐藏右侧面板 |
 | Ctrl+Shift+M / Ctrl+Shift+G / Ctrl+` / Ctrl+Shift+I | 成员 / 改动 / 终端 / 详情 |
@@ -145,7 +160,7 @@ tests/e2e/       Playwright（Electron + desk serve + 假模型）
 | Ctrl+/ | 快捷键列表 |
 | Ctrl+Q | 退出 DeskCode（有会话在运行时先确认） |
 
-终端获得焦点时，Ctrl+K、Ctrl+L 这类按键交给 shell；只有 Ctrl+`、Ctrl+Shift+M、Ctrl+Shift+G、Ctrl+Shift+I 和 Ctrl+, 仍由应用处理。终端里用 Ctrl+Shift+C / Ctrl+Shift+V 复制粘贴，有选中内容时 Ctrl+C 也是复制。开发版本的开发者工具在 F12。
+macOS 上把 Ctrl 换成 ⌘。终端获得焦点时，Ctrl+K、Ctrl+L 这类按键交给 shell；只有 Ctrl+`、Ctrl+Shift+M、Ctrl+Shift+G、Ctrl+Shift+I 和 Ctrl+, 仍由应用处理。终端里用 Ctrl+Shift+C / Ctrl+Shift+V 复制粘贴，有选中内容时 Ctrl+C 也是复制。开发版本的开发者工具在 F12。
 
 ## 安全要点
 

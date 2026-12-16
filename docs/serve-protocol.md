@@ -50,7 +50,7 @@ desk serve [--host 127.0.0.1] [--port 7890] [--port-file 文件] [--token 密钥
 | `PATCH /api/sessions/:id` | `{"title"}` 重命名，同时写入历史 |
 | `DELETE /api/sessions/:id[?forget=1]` | 取消执行中的任务并关闭会话；`forget=1` 同时删除已保存的对话。返回 `closed`、`forgotten` |
 | `POST /api/sessions/:id/mode` | `mode`（`ask` / `edit` / `plan` / `full`）、`no_net`；执行中的任务从下一次工具调用起生效 |
-| `POST /api/sessions/:id/prompt` | `prompt`、可选 `mode` 和 `attachments`（见下文）。返回 `202`，带 `turn_id`。需求按顺序排队执行。以 `/名称 参数` 开头的需求和终端里一样展开为自定义指令、技能或 MCP 提示词 |
+| `POST /api/sessions/:id/prompt` | `prompt`、可选 `mode` 和 `attachments`（见下文）。带 `discuss` 时交给几位成员讨论，带 `review` 时请被点名的成员审核改动（见「讨论与审核」）。返回 `202`，带 `turn_id`。需求按顺序排队执行。以 `/名称 参数` 开头的需求和终端里一样展开为自定义指令、技能或 MCP 提示词 |
 | `POST /api/sessions/:id/approve` | `request_id`、`option`（`allow` / `allow_always` / `reject`）、可选 `feedback`（拒绝理由，最多 4096 字节）。旧客户端的 `allow` 布尔值照常接受。没有待批准的操作时返回 `409` |
 | `POST /api/sessions/:id/cancel` | 停止当前任务；`{"clear_queue":true}` 同时撤回排队的需求 |
 | `POST /api/sessions/:id/rewind` | `turn_id`、`files`（默认 `true`，同时还原该轮及之后的文件改动）。返回 `prompt`（被移除的需求原文，可放回输入框）、`removed_turns`、`files_summary`；随后推送新的 `snapshot` |
@@ -59,7 +59,7 @@ desk serve [--host 127.0.0.1] [--port 7890] [--port-file 文件] [--token 密钥
 | `GET /api/sessions/:id/files?q=&limit=` | `@` 补全：`files[]`（遵守 `.gitignore`，排除敏感文件） |
 | `GET /api/sessions/:id/changes[?path=]` | 本会话改过的文件：`path`、`status`（`added` / `modified` / `deleted`）、`added`、`removed`、`binary`；带 `path` 时附该文件的统一 diff（`diff`）。依据检查点记录比对，不依赖 git |
 | `GET /api/sessions/:id/git[?path=]` | 工作区未提交的改动：`available`、`branch`、`files[]`（`path`、`index`、`worktree`、`from`、`added`、`removed`）；带 `path` 时返回 `diff` 和 `staged_diff`。git 运行时关闭钩子与 fsmonitor、不写索引；仓库配置会运行外部程序时返回 `available:false` 和原因 |
-| `POST /api/sessions/:id/members` | 邀请成员：`name`、`profile`（不填用会话的模型）、`persona`、`permission`、`join`（默认 `true`）。返回 `201 {"member"}`；名称不合规或权限无效返回 400，同名（不区分大小写）返回 409，每段对话最多 8 位 |
+| `POST /api/sessions/:id/members` | 邀请成员：`name`、`profile`（不填用会话的模型）、`persona`、`permission`、`join`（默认 `true`）、`review`（只在有文件改动的那一轮之后发言，并给出结论）、`autofix`（结论为需要修改时让 DeskCode 接着改，最多两次）。返回 `201 {"member"}`；名称不合规或权限无效返回 400，同名（不区分大小写）返回 409，每段对话最多 8 位 |
 | `PATCH /api/sessions/:id/members/:mid` | 修改成员的上述字段，返回 `member` |
 | `DELETE /api/sessions/:id/members/:mid` | 移除成员；它正在发言时一并停下。它说过的话留在对话里 |
 | `POST /api/sessions/:id/members/:mid/skip` | 跳过它这一轮：正在发言就停下，在队列里就移出；都不是时返回 409 |
@@ -87,6 +87,27 @@ desk serve [--host 127.0.0.1] [--port 7890] [--port-file 文件] [--token 密钥
 
 **会话与历史**：新会话在第一条需求时保存，标题取自需求。保存的对话在终端 TUI 里同样可见。同一段对话同一时间只能在一处继续：serve 打开它期间，终端打开会提示正在使用，反之 serve 恢复时返回 `409`。
 
+### 讨论与审核
+
+**讨论**：`POST /prompt` 带 `"discuss": {"rounds": 2, "members": ["main", "<成员 ID>", …]}`。`main` 是 DeskCode，共 2–8 位，`rounds` 为 1–3。每一轮里所有人同时发言；第二轮起能看到之前的发言。讨论期间没有人能改文件或运行命令。最后 DeskCode 收尾。
+
+`discussion` 事件都带 `turn_id` 和 `type`：
+
+| `type` | 其余字段 |
+|---|---|
+| `start` | `rounds`、`members[]`（`id`、`name`、`model`） |
+| `round` | `round` |
+| `text` / `activity` | `round`、`member_id`，以及新增的 `text` 或正在做的事 `activity` |
+| `done` | `round`、`member_id`、`status`、完整的 `text` 或 `error` |
+| `concluding`、`conclusion` | `conclusion` 带新增的 `text` |
+| `end` | `status`（`done` / `failed` / `cancelled`）、完整的 `conclusion` |
+
+会话快照的 `transcript` 里，一场讨论是一条 `role: "discussion"` 的记录，含 `members`、`statements[]` 和 `conclusion`。
+
+**审核**：`POST /prompt` 带 `"review"`，值为某一轮的 `turn_id`、`"session"`（整段对话的改动）或 `"git"`（Git 未提交的改动）；`prompt` 里必须 `@` 一位成员。结论在 `member_turn` 的 `verdict` 里。由 `autofix` 触发的返工会发出带 `fix_round` 的 `user_message`。
+
+**搜索**：`GET /api/search?q=` 在已保存的对话内容里查找。
+
 ## SSE 事件
 
 每个事件都有 `id:`，按会话递增。每个会话保留最近 4096 条（最多 16 MB）。重连时带 `Last-Event-ID` 请求头（或 `?last_event_id=`）：能补上时只补发之后的事件，否则先发 `snapshot`。积压超过 32 MB 的客户端会被断开，重连后补发或收到快照，不会悄悄丢事件。
@@ -100,7 +121,8 @@ desk serve [--host 127.0.0.1] [--port 7890] [--port-file 文件] [--token 密钥
 | `permission_resolved` | `request_id`、`allow`、`option` |
 | `session_meta` | 会话摘要（有变化时推送） |
 | `subagent` | `agent_id`、`agent`、`status`（`started` / `running` / `completed` / `failed` / `cancelled`）；开始时有 `prompt`、`background`、`readonly`、`branch`，进行中有 `step`、`tool`、`title`，结束时有 `summary`、`steps`、`tokens`、`usage` |
-| `member_turn` | 一位成员说完：`turn_id`、`member_id`、`name`、`status`（`done` / `failed` / `skipped`），失败时有 `error` |
+| `member_turn` | 一位成员说完：`turn_id`、`member_id`、`name`、`status`（`done` / `failed` / `skipped`），失败时有 `error`，审核时有 `verdict`（`pass` / `changes`） |
+| `discussion` | 一场讨论的进展，见「讨论与审核」 |
 | `context_compacted` | `summary` |
 | `turn_done` | `turn_id`、`status`（`completed` / `plan_ready` / `cancelled` / `failed`）、`state`、`tokens`、`error`。有成员发言时，在最后一位成员说完后才推送；成员发言中停止，状态为 `cancelled` |
 | `queue_cleared` | `dropped` |

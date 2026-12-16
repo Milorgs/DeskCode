@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="desktop/resources/icon.svg" width="96" alt="" />
+</p>
+
 # DeskCode
 
 **原生 C++20 跨平台终端与桌面 AI 编程助手** — 集成本地代码精确编辑、Linux Landlock 内核沙箱命令执行、多模态桌面无障碍自动化、OpenAI / Anthropic 原生双协议流式推理与 MCP 工具生态。
@@ -10,10 +14,26 @@
 简体中文 | [English](README_EN.md)
 
 <p align="center">
-  <img src="docs/assets/deskcode-terminal.svg" width="880" alt="DeskCode 并行 Git Worktree 与 LSP 自动诊断演示" />
+  <img src="docs/assets/desktop-discussion.png" width="880" alt="DeskCode Desktop：三个 AI 同时讨论一个问题" />
+</p>
+
+## 两个特点
+
+**桌面端：叫几个 AI 一起讨论。** 点输入框旁的「讨论」，选两到八位成员，每位可以用不同厂商的模型、有自己的身份。大家先同时独立发言，再互相回应，最后由 DeskCode 整理成结论、共识、分歧和下一步，点「按结论开始做」就动手。改完还可以请另一个 AI 审核，它认为有问题就打回去继续改。
+
+**命令行：几件事同时做。** 在对话里输入一行，每个任务在自己的 Git worktree 里进行，互不干扰，做完合并回工作区，`/undo` 可以一起撤回：
+
+```text
+/parallel 补充登录测试 @deepseek | 写 README 说明 @kimi | 加上类型声明
+```
+
+两边共用模型配置和对话历史，Linux、Windows、macOS 都能用。第一次打开会有一份很短的指引，随时可以跳过。
+
+<p align="center">
+  <img src="docs/assets/desktop-review.png" width="880" alt="另一个 AI 审核改动并打回修改" />
 </p>
 <p align="center">
-  <img src="docs/assets/deskcode-gui.svg" width="880" alt="DeskCode 跨平台原生桌面 GUI 无障碍操控演示" />
+  <img src="docs/assets/terminal-parallel.png" width="880" alt="终端里三个任务并行完成" />
 </p>
 
 ---
@@ -31,7 +51,7 @@
 - **可写并行子代理与 Git Worktree 隔离**：通过 `delegate_task` + `subagent_output` 可并发启动最多 4 个独立子代理（支持 `.deskcode/agents/*.md`、`.claude/agents/*.md` 与插件 `agents/*.md` 自定义角色），在各自临时 `git worktree` 分支（`desk/<agent>-<id>`）中并行改代码跑测试，完成后零冲突合并回主分支。
 - **IDE 原生扩展（VS Code + ACP）、Skills/插件生态、GitHub Action 与 Python SDK**：提供 [VS Code 原生扩展](editors/vscode/README.md)（`.vsix`）以及内置 `desk acp` 直连 **Zed** 与 **JetBrains IDEs**；支持 `SKILL.md` 技能与 `desk plugin` 插件管理器（兼容 Claude Code 插件包与 `PreToolUse` / `PostToolUse` 钩子）；随附官方 [GitHub Action](action/README.md)（`Milorgs/DeskCode/action@main`）与零依赖 [Python SDK](sdk/python/README.md)（`deskcode`）。
 - **`desk serve` 多端共享守护进程、全协议 MCP（含 OAuth）与系统通知**：`desk serve` 启动本地 HTTP + SSE 守护服务与内置响应式 **Web 控制台**，终端 `desk attach`、浏览器与 Python SDK `DeskServeClient` 可同时挂载并远程审批同一个实时会话；后台对话完成或待批准支持原生桌面通知（`--notify` / `/notify`）；完整支持本地 `stdio` 与远程 `Streamable HTTP` **MCP 服务**（含 `tools`、`resources`、`prompts` 与 `desk mcp auth` **OAuth 2.0 + S256 PKCE** 自动续期）。
-- **DeskCode Desktop 图形客户端（Linux）**：与命令行版各自独立可用的桌面应用，自带 `desk` 引擎，首次打开就能在界面里添加模型；两边共用模型配置、对话历史和 MCP 设置。包含按工作区排列的会话与历史对话、流式 Markdown 与工具卡片、内联审批、改动面板（统一 / 并排 diff，含 Git 工作区）、内置终端、会话详情、`/rewind` 回退和 Ctrl+K 命令面板；支持深浅主题、中英文界面、原生 Wayland 与 Fcitx5 输入法。详见 [`desktop/README.md`](desktop/README.md)。
+- **DeskCode Desktop 图形客户端（Linux / Windows / macOS）**：与命令行版各自独立可用，自带 `desk` 引擎，首次打开就能在界面里添加模型；两边共用模型配置、对话历史和 MCP 设置。支持多 AI 讨论、成员与改动审核、按工作区排列的会话、内联审批、统一 / 并排 diff、内置终端、对话内查找与全文搜索、拖入文件、`/rewind` 回退和命令面板；深浅主题、中英文界面。详见 [`desktop/README.md`](desktop/README.md)。
 
 ---
 
@@ -77,17 +97,26 @@ cd packaging/aur && makepkg -si
 ```
 更多 WinGet 与自建软件源维护说明见 [`packaging/README.md`](packaging/README.md)。
 
-### DeskCode Desktop（Linux 图形客户端）
+### DeskCode Desktop（图形客户端）
 
-从源码安装到 `~/.local`，并加入应用菜单。桌面端自带 `desk` 引擎，不需要另装命令行版；需要 Node.js 22.12 以上，以及下文「从源码构建与测试」里列出的 C++ 依赖：
+从 [最新发布页](https://github.com/Milorgs/DeskCode/releases/latest) 下载对应的文件。自带引擎，不需要另装命令行版：
+
+| 系统 | 文件 | 打开方式 |
+|---|---|---|
+| Windows 10/11 x64 | `DeskCode-Desktop-<版本>-win-x64-setup.exe`（或免安装的 `.zip`） | 双击安装。安装包没有购买代码签名证书，SmartScreen 提示时点「更多信息 → 仍要运行」 |
+| macOS 12+ Apple 芯片 | `DeskCode-Desktop-<版本>-mac-arm64.dmg` | 拖进「应用程序」。应用未经 Apple 公证，第一次打开被拦下时，到「系统设置 → 隐私与安全性」点「仍要打开」 |
+| macOS 12+ Intel | `DeskCode-Desktop-<版本>-mac-x64.dmg` | 同上 |
+| Linux x64 | `DeskCode-Desktop-<版本>-linux-x86_64.AppImage` | `chmod +x` 后运行 |
+
+每个文件的 SHA256 都在发布页的 `SHA256SUMS.txt` 里。Linux 也可以从源码安装到 `~/.local` 并加入应用菜单，需要 Node.js 22.12 以上和下文的 C++ 依赖：
 
 ```sh
 git clone https://github.com/Milorgs/DeskCode.git && cd DeskCode
-(cd desktop && npm install)     # 桌面端依赖
-make install-desktop            # 构建引擎与内置终端用的 node-pty，装到 ~/.local/share/deskcode-desktop
+(cd desktop && npm install)
+make install-desktop
 ```
 
-安装后在应用菜单里打开「DeskCode Desktop」，或运行 `deskcode-desktop`；第一次打开时在界面里添加模型即可。卸载：`desktop/scripts/install-local.sh --uninstall`。命令行版和桌面端可以分别安装、升级和卸载，共用 `~/.config/desk-agent` 里的模型配置与对话历史。CI 另外构建 AppImage。
+卸载源码安装的版本：`desktop/scripts/install-local.sh --uninstall`。
 
 ---
 
@@ -155,6 +184,7 @@ desk doctor                 # 检查工作区权限、模型配置、沙箱与�
 | `/go [补充说明]` | 批准当前计划，退出计划模式并开始实施 |
 | `/rewind` | 选择回退到某条历史需求之前：可同时撤回对话与文件改动，或仅回退对话 |
 | `/cost` · `/price 输入价 输出价 [缓存价] [币种]` | 查看本对话按输入 / 缓存命中 / 输出拆分的词元与估算费用 · 设置当前模型每百万词元单价（`/price off` 清除） |
+| `/parallel 任务一 \| 任务二 @模型配置` | 同时进行 2–6 个任务，各自在独立的 Git worktree 里，完成后合并到工作区（不提交）；有冲突的保留分支 `desk/lane-*` |
 | `/bg`（或 `Ctrl+B`） | 把正在执行的命令转入后台继续运行，任务不中断 |
 | `/compact` | 主动调用当前模型将长对话压缩为高密度工程续接摘要 |
 | `/paste [说明]` | 从系统剪贴板读取图片并附带到当前输入（或按 `Ctrl+V`） |
@@ -162,7 +192,7 @@ desk doctor                 # 检查工作区权限、模型配置、沙箱与�
 | `/commands` · `/skills` · `/plugins` · `/agents` | 查看自定义指令 · 查看 `SKILL.md` 技能（与内置指令同名的技能会标出）· 查看已安装插件 · 查看内置与自定义子代理 |
 | `/approval`（或 `/perm`） | 切换当前对话批准模式（请求批准 / 帮我批准 / 完全访问权限） |
 | `/model` · `/reasoning` | 切换模型配置 · 调整模型原生推理强度档位 |
-| `/mcp` · `/status` · `/clear` · `/new` · `/help` | 管理 MCP 服务 · 查看会话与词元状态 · 清空上下文 · 新建对话 · 查看快捷键帮助 |
+| `/mcp` · `/status` · `/clear` · `/new` · `/tour` · `/help` | 管理 MCP 服务 · 查看会话与词元状态 · 清空上下文 · 新建对话 · 重看指引 · 查看快捷键帮助 |
 
 ### 键盘与鼠标操作
 
@@ -240,7 +270,7 @@ desk plugin validate ./my-plugin           # 校验插件目录结构与清单
 ### 6. IDE 接入与 `desk serve` 多端共享守护模式
 - **VS Code 扩展（[`editors/vscode/`](editors/vscode/README.md)）**：从 [GitHub Releases](https://github.com/Milorgs/DeskCode/releases) 下载 `deskcode-vscode-2.0.0.vsix` 后执行 `code --install-extension deskcode-vscode-2.0.0.vsix`，即可在侧边栏使用流式对话、四档模式切换、双栏原生 Diff 审阅、权限审批以及右键「选中代码提问 / 修复当前文件报错」。
 - **多端共享会话守护进程（`desk serve` + `desk attach`）**：运行 `desk serve --port 7890 --notify` 打开内置 Web 控制台（`http://127.0.0.1:7890`），可在多个终端（`desk attach -p "..."`）、浏览器或移动端隧道上共享同一个实时会话并跨端点击批准。会话会存入对话历史，重启守护进程后可以接着用；结构化事件、断线补发、回退、压缩和改动查看等接口见 [serve 协议 v2](docs/serve-protocol.md)。
-- **DeskCode Desktop（[`desktop/`](desktop/README.md)）**：Linux 图形客户端，用自带的引擎拉起只属于自己的 `desk serve`（随机令牌、仅本机），也可以在设置里连接已经运行的实例。
+- **DeskCode Desktop（[`desktop/`](desktop/README.md)）**：图形客户端，用自带的引擎拉起只属于自己的 `desk serve`（随机令牌、仅本机），也可以在设置里连接已经运行的实例。
 - **Zed / JetBrains ACP 接入**：运行 `desk acp` 启动标准 ACP v1 服务端。例如在 Zed `settings.json` 中添加：
 
 ```json
