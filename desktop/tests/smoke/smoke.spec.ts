@@ -61,7 +61,7 @@ test.beforeAll(async () => {
   fs.writeFileSync(path.join(data, 'settings.json'), JSON.stringify({ workspaces: [work], lastWorkspace: work, language: 'zh', theme: 'light' }));
   const portFile = path.join(root, 'model.port');
   model = spawn(windows ? 'python' : 'python3', ['-I', path.join(repo, 'tools', 'fake_model.py'), portFile], { stdio: 'inherit' });
-  await expect.poll(() => fs.existsSync(portFile) && fs.readFileSync(portFile, 'utf8').trim(), { timeout: 20_000 }).toBeTruthy();
+  await expect.poll(() => fs.existsSync(portFile) && fs.readFileSync(portFile, 'utf8').trim(), { timeout: 60_000 }).toBeTruthy();
   modelUrl = `http://127.0.0.1:${fs.readFileSync(portFile, 'utf8').trim()}/v1`;
   app = await electron.launch({
     ...(executable ? { executablePath: executable } : {}),

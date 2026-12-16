@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 
 PACE = 0.018
 WAIT = 1.0
@@ -252,13 +253,20 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer 会反查主机名，在 macOS 上可能等上几十秒；这里用不到它。
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main():
     global PACE, WAIT
     if len(sys.argv) > 2:
         PACE = float(sys.argv[2])
     if len(sys.argv) > 3:
         WAIT = float(sys.argv[3])
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = Server(("127.0.0.1", 0), Handler)
     with open(sys.argv[1], "w") as handle:
         handle.write(str(server.server_address[1]))
     server.serve_forever()
