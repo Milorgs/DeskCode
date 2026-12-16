@@ -50,27 +50,22 @@ function environment(): Record<string, string> {
   };
 }
 
-/** Where Electron keeps the app's own settings on this system. */
-function userData(): string {
-  const home = path.join(root, 'home');
-  if (windows) return path.join(home, 'AppData', 'Roaming', 'DeskCode Desktop');
-  if (mac) return path.join(home, 'Library', 'Application Support', 'DeskCode Desktop');
-  return path.join(home, '.config', 'DeskCode Desktop');
-}
+/** The app's own settings. Told on the command line: macOS and Windows ask the system for this folder, not the environment. */
+const data = path.join(root, 'user data');
 
 test.describe.configure({ mode: 'serial' });
 
 test.beforeAll(async () => {
-  for (const dir of [shots, work, userData(), path.join(root, 'home', 'AppData', 'Local')]) fs.mkdirSync(dir, { recursive: true });
+  for (const dir of [shots, work, data, path.join(root, 'home', 'AppData', 'Local')]) fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(work, 'README.md'), '# Demo\n\ngreet() helper\n');
-  fs.writeFileSync(path.join(userData(), 'settings.json'), JSON.stringify({ workspaces: [work], lastWorkspace: work, language: 'zh', theme: 'light' }));
+  fs.writeFileSync(path.join(data, 'settings.json'), JSON.stringify({ workspaces: [work], lastWorkspace: work, language: 'zh', theme: 'light' }));
   const portFile = path.join(root, 'model.port');
   model = spawn(windows ? 'python' : 'python3', ['-I', path.join(repo, 'tools', 'fake_model.py'), portFile], { stdio: 'inherit' });
   await expect.poll(() => fs.existsSync(portFile) && fs.readFileSync(portFile, 'utf8').trim(), { timeout: 20_000 }).toBeTruthy();
   modelUrl = `http://127.0.0.1:${fs.readFileSync(portFile, 'utf8').trim()}/v1`;
   app = await electron.launch({
     ...(executable ? { executablePath: executable } : {}),
-    args: [...(executable ? [] : [desktop]), '--lang=zh-CN', ...(process.env.DESK_E2E_WAYLAND ? ['--ozone-platform=wayland', ...(fs.existsSync('/dev/dri') ? [] : ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])] : [])],
+    args: [...(executable ? [] : [desktop]), '--lang=zh-CN', `--user-data-dir=${data}`, ...(process.env.DESK_E2E_WAYLAND ? ['--ozone-platform=wayland', ...(fs.existsSync('/dev/dri') ? [] : ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])] : [])],
     env: { ...environment(), ...(process.env.DESK_E2E_WAYLAND ? { XDG_RUNTIME_DIR: process.env.DESK_E2E_RUNTIME ?? '', WAYLAND_DISPLAY: process.env.DESK_E2E_WAYLAND } : {}) },
     timeout: 90_000,
     colorScheme: null,
@@ -116,7 +111,7 @@ test('points out the first steps once', async () => {
     await page.keyboard.press('Enter');
   }
   await expect(tour).toHaveCount(0);
-  await expect.poll(() => JSON.parse(fs.readFileSync(path.join(userData(), 'settings.json'), 'utf8')).tourSeen).toBe(true);
+  await expect.poll(() => JSON.parse(fs.readFileSync(path.join(data, 'settings.json'), 'utf8')).tourSeen).toBe(true);
 });
 
 test('answers, edits after asking, and knows the files', async () => {

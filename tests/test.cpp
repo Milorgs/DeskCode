@@ -4971,7 +4971,7 @@ static void test_terminal_tour(){
         output.clear();
         CHECK(write(master,"\r",1)==1);
     }
-    CHECK(terminal_until(master,output,"4/4")&&output.find("/parallel fix the login")!=std::string::npos);
+    CHECK(terminal_until(master,output,"4/4")&&terminal_until(master,output,"/parallel fix the login"));
     CHECK(access(mark.c_str(),F_OK)!=0);
     output.clear();
     CHECK(write(master,"\r",1)==1);

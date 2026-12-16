@@ -217,14 +217,18 @@ jobs:
           npm run typecheck
           npm test
           npm run build
+      - name: Unpack the engine
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          Expand-Archive "$env:RUNNER_TEMP/engine/desk-agent-windows-x64.zip" "$env:RUNNER_TEMP/engine/desk"
+          New-Item -ItemType Directory -Force engine | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/engine/desk/desk.exe" engine/desk.exe
+          & engine/desk.exe --version
       - name: Package
         working-directory: desktop
         shell: bash
         run: |
-          mkdir -p engine
-          unzip -o -q "$(cygpath -u "$RUNNER_TEMP")/engine/desk-agent-windows-x64.zip" -d "$(cygpath -u "$RUNNER_TEMP")/engine/desk"
-          cp "$(cygpath -u "$RUNNER_TEMP")/engine/desk/desk.exe" engine/desk.exe
-          engine/desk.exe --version
           npx --yes electron-builder@26 --win nsis zip --x64 --publish never
           (cd dist && sha256sum DeskCode-Desktop-*.exe DeskCode-Desktop-*.zip > SHA256SUMS-desktop-win.txt && cat SHA256SUMS-desktop-win.txt)
       - name: Walk through the packaged app
