@@ -5086,7 +5086,7 @@ static void test_parallel_command(){
     // the same file keeps its branch.
     CHECK(content("文件一.txt")=="one\n"&&content("two.txt")=="two\n"&&content("base.txt")=="base\nmine\n");
     {
-        JsonPtr branches(run_command(&a,"git branch --list 'desk/lane-*' | wc -l && git worktree list | wc -l && git log --oneline | wc -l",5000));
+        JsonPtr branches(run_command(&a,"(git branch --list 'desk/lane-*' | wc -l && git worktree list | wc -l && git log --oneline | wc -l) | tr -d ' '",5000));
         CHECK(!strcmp(sget(branches.get(),"output"),"1\n1\n1\n"));
         J *last=at(a.messages,alen(a.messages)-1);
         const std::string summary=sget(last,"content");

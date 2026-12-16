@@ -152,7 +152,10 @@ static void test_model_switch(){
         CHECK(tasks.resume(id,"selected work",settings.get()));CHECK(await(tasks,id,"已完成"));
     }
     original.done();selected.done();JsonPtr request(selected.request(0));
-    CHECK(!strcmp(sget(request.get(),"model"),"selected-model"));CHECK(alen(get(request.get(),"messages"))==1);CHECK(!get(request.get(),"system"));
+    CHECK(!strcmp(sget(request.get(),"model"),"selected-model"));
+    // The new model carries on with the conversation instead of starting over.
+    {J *messages=get(request.get(),"messages");CHECK(alen(messages)==3);CHECK(strstr(json_object_to_json_string(at(messages,0)),"original work"));CHECK(strstr(json_object_to_json_string(at(messages,2)),"selected work"));}
+    CHECK(!get(request.get(),"system"));
     CHECK(selected.headers(0).find("x-api-key: selected-test-key")!=std::string::npos);CHECK(selected.headers(0).find("Authorization:")==std::string::npos);
     J *message=obj();put(message,"role",str("user"));put(message,"content",str("keep this context"));add(app.messages,message);
     auto revision=app.session_revision;CHECK(!activate(&app,"selected"));CHECK(app.session_revision==revision&&alen(app.messages)==1);
