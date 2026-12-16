@@ -92,7 +92,7 @@ function command(): { executable: string; args: string[]; env: Record<string, st
   if (process.env.DESK_E2E_WAYLAND && process.env.DESK_E2E_RUNTIME) {
     env.XDG_RUNTIME_DIR = process.env.DESK_E2E_RUNTIME;
     env.WAYLAND_DISPLAY = process.env.DESK_E2E_WAYLAND;
-    args.push('--ozone-platform=wayland', ...(fs.existsSync('/dev/dri') ? [] : ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader']));
+    args.push('--ozone-platform=wayland', ...(fs.existsSync('/dev/dri') ? [] : ['--disable-gpu']));
   }
   // The electron package's main export is the path of its binary.
   const executable = installed ?? (createRequire(__filename)('electron') as string);

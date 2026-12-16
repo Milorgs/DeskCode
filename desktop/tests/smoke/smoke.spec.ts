@@ -65,7 +65,7 @@ test.beforeAll(async () => {
   modelUrl = `http://127.0.0.1:${fs.readFileSync(portFile, 'utf8').trim()}/v1`;
   app = await electron.launch({
     ...(executable ? { executablePath: executable } : {}),
-    args: [...(executable ? [] : [desktop]), '--lang=zh-CN', `--user-data-dir=${data}`, ...(process.env.DESK_E2E_WAYLAND ? ['--ozone-platform=wayland', ...(fs.existsSync('/dev/dri') ? [] : ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'])] : [])],
+    args: [...(executable ? [] : [desktop]), '--lang=zh-CN', `--user-data-dir=${data}`, ...(process.env.DESK_E2E_WAYLAND ? ['--ozone-platform=wayland', ...(fs.existsSync('/dev/dri') ? [] : ['--disable-gpu'])] : [])],
     env: { ...environment(), ...(process.env.DESK_E2E_WAYLAND ? { XDG_RUNTIME_DIR: process.env.DESK_E2E_RUNTIME ?? '', WAYLAND_DISPLAY: process.env.DESK_E2E_WAYLAND } : {}) },
     timeout: 90_000,
     colorScheme: null,

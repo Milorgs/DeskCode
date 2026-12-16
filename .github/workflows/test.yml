@@ -178,7 +178,7 @@ jobs:
         env:
           DESK_E2E_SHOTS: ${{ runner.temp }}/shots
         run: |
-          export DESK_E2E_APP="$PWD/dist/${{ matrix.unpacked }}/DeskCode Desktop.app/Contents/MacOS/deskcode-desktop"
+          export DESK_E2E_APP="$PWD/dist/${{ matrix.unpacked }}/DeskCode Desktop.app/Contents/MacOS/DeskCode Desktop"
           npx playwright test -c playwright.smoke.config.ts
       - uses: actions/upload-artifact@v4
         if: always()
