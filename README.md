@@ -14,7 +14,8 @@
 简体中文 | [English](README_EN.md)
 
 <p align="center">
-  <img src="docs/assets/desktop-discussion.png" width="880" alt="DeskCode Desktop：三个 AI 同时讨论一个问题" />
+  <img src="docs/assets/desktop-discussion.gif" width="880" alt="DeskCode Desktop：三个 AI 讨论一个问题，给出结论，再按结论修改代码" />
+  <br /><sub>界面为真实录制，等待部分加快播放；模型回复由演示用的模拟模型给出</sub>
 </p>
 
 ## 两个特点
@@ -30,7 +31,7 @@
 两边共用模型配置和对话历史，Linux、Windows、macOS 都能用。第一次打开会有一份很短的指引，随时可以跳过。
 
 <p align="center">
-  <img src="docs/assets/terminal-parallel.png" width="880" alt="终端里三个任务并行完成" />
+  <img src="docs/assets/terminal-parallel.gif" width="880" alt="终端里三个任务同时进行，完成后合并回工作区" />
 </p>
 
 ---

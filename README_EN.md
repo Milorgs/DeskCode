@@ -14,7 +14,8 @@
 [简体中文](README.md) | English
 
 <p align="center">
-  <img src="docs/assets/desktop-discussion.png" width="880" alt="DeskCode Desktop: three AIs discussing one question at the same time" />
+  <img src="docs/assets/desktop-discussion.gif" width="880" alt="DeskCode Desktop: three AIs discuss a question, reach a conclusion, and DeskCode carries it out" />
+  <br /><sub>Recorded in the real app, with waits sped up; the replies come from a scripted demo model</sub>
 </p>
 
 ## What sets it apart
@@ -30,7 +31,7 @@
 Both share model configurations and conversation history, on Linux, Windows and macOS. The first launch points out the essentials in a few steps you can skip.
 
 <p align="center">
-  <img src="docs/assets/terminal-parallel.png" width="880" alt="Three tasks finishing in parallel in the terminal" />
+  <img src="docs/assets/terminal-parallel.gif" width="880" alt="Three tasks run at the same time in the terminal and merge back into the workspace" />
 </p>
 
 ---
