@@ -3,7 +3,7 @@ import type { SavedMember } from '../../src/shared/ipc';
 import { MAIN_SEAT, type SessionMember, type SessionSnapshot, type StreamEvent } from '../../src/shared/protocol';
 import { translate, type Translate } from '../../src/renderer/i18n';
 import { noticeFor } from '../../src/renderer/lib/notify';
-import { newSeat, nextProfile, proposeSeats } from '../../src/renderer/lib/seats';
+import { candidatesOf, draftMembers, nextProfile, seatsOf } from '../../src/renderer/lib/seats';
 import { applyEvents, emptySummary, emptyView, fromSnapshot, type Discussion, type SessionView } from '../../src/renderer/state/events';
 
 const t: Translate = (key, vars) => translate('zh', key, vars);
@@ -87,25 +87,40 @@ describe('seats', () => {
   const member = (id: string, name: string, profile = 'A') => ({ id, name, profile, persona: '', permission: 'read', join: false }) as SessionMember;
   const saved = (name: string, profile = 'B') => ({ name, profile, persona: '', permission: 'read', join: false, auto: false }) as SavedMember;
 
-  it('fills up with roles on other models', () => {
-    const seats = proposeSeats([], [], providers, 'A', t);
-    expect(seats.map((seat) => [seat.name, seat.profile])).toEqual([
-      ['DeskCode', 'A'],
-      ['架构师', 'B'],
-      ['产品', 'C'],
+  it('seats DeskCode and who is in the conversation, nobody else', () => {
+    expect(seatsOf([], 'A', []).map((seat) => seat.name)).toEqual(['DeskCode']);
+    const seats = seatsOf([member('m1', '小李', 'B'), member('m2', '小王')], 'A', ['小王']);
+    expect(seats.map((seat) => [seat.id, seat.profile, seat.on])).toEqual([
+      [MAIN_SEAT, 'A', true],
+      ['m1', 'B', true],
+      ['m2', 'A', false],
     ]);
-    expect(seats.every((seat) => seat.on)).toBe(true);
   });
 
-  it('seats who is here first, then the members kept', () => {
-    expect(proposeSeats([member('m1', '小李'), member('m2', '小王')], [saved('老张')], providers, 'A', t).map((seat) => seat.id)).toEqual([MAIN_SEAT, 'm1', 'm2']);
-    expect(proposeSeats([member('m1', '小李')], [saved('老张')], providers, 'A', t).map((seat) => seat.name)).toEqual(['DeskCode', '小李', '老张']);
-    // A kept member whose model is gone is not proposed.
-    expect(proposeSeats([], [saved('老张', 'gone')], providers, 'A', t).some((seat) => seat.name === '老张')).toBe(false);
+  it('offers members, those kept and the roles, in an order that stays', () => {
+    const kept = [saved('老张'), saved('走了', 'gone')];
+    const before = candidatesOf(seatsOf([member('m1', '小李')], 'A', []), kept, providers, t);
+    expect(before.map((person) => [person.name, person.on])).toEqual([
+      ['DeskCode', true],
+      ['小李', true],
+      // One whose model is gone is not offered.
+      ['老张', false],
+      ['架构师', false],
+      ['产品', false],
+      ['测试', false],
+    ]);
+    const after = candidatesOf(seatsOf([member('m1', '小李'), member('m2', '架构师', 'C')], 'A', []), kept, providers, t);
+    expect(after.map((person) => person.name)).toEqual(before.map((person) => person.name));
+    expect(after[3]).toEqual({ name: '架构师', profile: 'C', on: true });
   });
 
-  it('works with a single model too', () => {
-    expect(proposeSeats([], [], [{ name: 'A', model: 'a' }], 'A', t).map((seat) => seat.profile)).toEqual(['A', 'A', 'A']);
-    expect(nextProfile([newSeat(saved('x', 'B')), newSeat(saved('y', 'C'))], providers, 'A')).toBe('A');
+  it('suggests a model the others do not use', () => {
+    expect(candidatesOf(seatsOf([], 'A', []), [], providers, t)[1].invite).toMatchObject({ name: '架构师', profile: 'B' });
+    expect(candidatesOf(seatsOf([member('m1', 'x', 'B')], 'A', []), [], providers, t).find((person) => person.name === '产品')?.profile).toBe('C');
+    expect(nextProfile([{ profile: 'A' }], [{ name: 'A', model: 'a' }], 'A')).toBe('A');
+  });
+
+  it('shows members chosen before the conversation starts like any other', () => {
+    expect(draftMembers([{ ...saved('老张'), auto: true }])).toEqual([{ id: 'new:老张', name: '老张', profile: 'B', persona: '', permission: 'read', join: false }]);
   });
 });

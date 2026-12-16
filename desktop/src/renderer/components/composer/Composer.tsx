@@ -4,7 +4,8 @@ import type { Mode, PromptAttachment } from '../../../shared/protocol';
 import { IMAGE_TYPES, insertWords, mentionOf } from '../../lib/attach';
 import { formatTokens } from '../../lib/format';
 import { SHORTCUTS } from '../../lib/shortcuts';
-import { useT } from '../../state/hooks';
+import { SEAT_LIMIT } from '../../lib/seats';
+import { useSeats, useT } from '../../state/hooks';
 import {
   activeView,
   activeWorkspace,
@@ -104,6 +105,9 @@ export function Composer({ hero = false }: { hero?: boolean }) {
   const [sending, setSending] = useState(false);
   const [dropping, setDropping] = useState(false);
   const table = useUi((state) => state.table);
+  const seats = useSeats();
+  const taking = seats.filter((seat) => seat.on).length;
+  const enough = taking >= 2 && taking <= SEAT_LIMIT;
   const input = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
 
@@ -262,7 +266,7 @@ export function Composer({ hero = false }: { hero?: boolean }) {
       return;
     }
     // A discussion needs at least two who speak.
-    if (table && table.seats.filter((seat) => seat.on).length < 2) return;
+    if (table && !enough) return;
     const attachments: PromptAttachment[] = images.map((image) => ({ type: 'image', data: image.data, name: image.name }));
     const sentKey = key;
     const sentImages = images;
@@ -270,7 +274,7 @@ export function Composer({ hero = false }: { hero?: boolean }) {
     setImages([]);
     setMenu(null);
     setSending(true);
-    const ok = table ? await startDiscussion(value, attachments, table.seats, table.rounds) : await sendPrompt(value, attachments);
+    const ok = table ? await startDiscussion(value, attachments, seats, table.rounds) : await sendPrompt(value, attachments);
     setSending(false);
     if (ok) {
       // What comes after the discussion goes to DeskCode again.
@@ -421,7 +425,7 @@ export function Composer({ hero = false }: { hero?: boolean }) {
               {t('composer.dropHere')}
             </div>
           )}
-          {table && <TableBar seats={table.seats} rounds={table.rounds} />}
+          {table && <TableBar seats={seats} rounds={table.rounds} />}
           {menu && (menu.kind === 'command' || suggestions.length > 0 || !!view) && (
             <div
               className={`absolute right-0 left-0 z-30 max-h-72 overflow-y-auto rounded-xl border border-line bg-elevated p-1 shadow-card ${hero ? 'top-full mt-2' : 'bottom-full mb-2'}`}
@@ -599,7 +603,7 @@ export function Composer({ hero = false }: { hero?: boolean }) {
                   data-testid="send"
                   title={t('composer.send')}
                   aria-label={t('composer.send')}
-                  disabled={!enabled || sending || (!text.trim() && images.length === 0) || (!!table && table.seats.filter((seat) => seat.on).length < 2)}
+                  disabled={!enabled || sending || (!text.trim() && images.length === 0) || (!!table && !enough)}
                   onClick={() => void submit()}
                   className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-accent text-accent-fg hover:opacity-90 disabled:bg-subtle disabled:text-faint"
                 >

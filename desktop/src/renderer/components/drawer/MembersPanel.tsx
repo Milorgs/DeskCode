@@ -6,9 +6,9 @@ import { formatTokens } from '../../lib/format';
 import { memberNameProblem, NAME_LIMIT } from '../../lib/members';
 import { ROLES } from '../../lib/seats';
 import type { SessionView } from '../../state/events';
-import { useT } from '../../state/hooks';
+import { useMembers, useT } from '../../state/hooks';
 import { addMember, forgetMember, openTable, removeMember, saveMember, setMode, setModel, skipMember, toast, updateMember, useStore } from '../../state/store';
-import { askConfirm, useUi } from '../../state/ui';
+import { askConfirm, closeDrawer, useUi } from '../../state/ui';
 import { MenuItem, Popover } from '../common/Popover';
 import { Switch } from '../common/Switch';
 import { MemberAvatar, memberHue } from '../members/MemberAvatar';
@@ -549,7 +549,8 @@ export function MembersPanel({ view }: { view: SessionView | null }) {
   const providers = useStore((state) => state.providers?.providers);
   const adding = useUi((state) => state.addingMember);
   const [form, setForm] = useState<string | null>(null);
-  const members = view?.summary.members ?? [];
+  const members = useMembers();
+  const choosing = useUi((state) => !!state.table);
   const speaker = view?.summary.round?.speaker ?? '';
   const queue = view?.summary.round?.queue ?? [];
   const profile = view?.summary.profile || draft?.profile || activeProfile;
@@ -607,7 +608,16 @@ export function MembersPanel({ view }: { view: SessionView | null }) {
           ),
         )}
         {form === 'new' ? (
-          <MemberForm member={null} members={members} defaultProfile={profile} onDone={() => setForm(null)} />
+          <MemberForm
+            member={null}
+            members={members}
+            defaultProfile={profile}
+            onDone={() => {
+              setForm(null);
+              // Opened from the composer while choosing who discusses: back to it.
+              if (choosing) closeDrawer();
+            }}
+          />
         ) : (
           <button
             type="button"
@@ -620,16 +630,18 @@ export function MembersPanel({ view }: { view: SessionView | null }) {
             {members.length >= 8 ? t('members.full') : t('members.add')}
           </button>
         )}
-        <button
-          type="button"
-          disabled={!canAdd}
-          data-testid="members-discuss"
-          onClick={() => openTable()}
-          className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-accent-soft px-3 py-2.5 text-[13px] font-medium text-accent hover:brightness-97 disabled:opacity-50"
-        >
-          <MessagesSquare size={14} />
-          {t('members.discuss')}
-        </button>
+        {!choosing && (
+          <button
+            type="button"
+            disabled={!canAdd}
+            data-testid="members-discuss"
+            onClick={() => openTable()}
+            className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-accent-soft px-3 py-2.5 text-[13px] font-medium text-accent hover:brightness-97 disabled:opacity-50"
+          >
+            <MessagesSquare size={14} />
+            {t('members.discuss')}
+          </button>
+        )}
         {absent.length > 0 && (
           <div className="pt-1.5">
             <div className="px-1.5 pb-1 text-xs text-muted">{t('members.saved')}</div>

@@ -19,13 +19,14 @@ import type {
   StreamEvent,
   WorkspaceInfo,
 } from '../../shared/protocol';
+import { MAIN_SEAT } from '../../shared/protocol';
 import { resolveLang, translate, type Lang, type MessageKey } from '../i18n';
 import { attentive, watchAttention } from '../lib/attention';
 import { loadDrafts, saveDrafts } from '../lib/drafts';
 import { conversationMarkdown } from '../lib/export';
 import { noticeFor, type Notice } from '../lib/notify';
 import { quoteText, withQuote } from '../lib/quote';
-import { isNew, proposeSeats, type Seat } from '../lib/seats';
+import { draftMembers, SEAT_LIMIT, type Candidate, type Seat } from '../lib/seats';
 import { applyEvents, emptySummary, emptyView, fromSnapshot, type SessionView, type TimelineItem } from './events';
 import { askConfirm, useUi } from './ui';
 
@@ -137,6 +138,11 @@ export function composerKey(state: Pick<State, 'active' | 'draft'>): string {
 
 export function activeView(state: State): SessionView | null {
   return state.active ? state.sessions[state.active] ?? null : null;
+}
+
+/** The model configuration DeskCode answers with in the conversation on screen. */
+export function mainProfile(state: State): string {
+  return activeView(state)?.summary.profile || state.draft?.profile || state.providers?.active || '';
 }
 
 /** Workspace of the active session or draft. */
@@ -567,35 +573,56 @@ export async function sendPrompt(text: string, attachments: PromptAttachment[], 
 /** The composer's next message opens a discussion; a second call goes back to DeskCode alone. */
 export function openTable(toggle = false): void {
   const state = get();
-  if (useUi.getState().table) {
+  const ui = useUi.getState();
+  if (ui.table) {
     if (toggle) useUi.setState({ table: null });
     focusComposer();
     return;
   }
-  const view = activeView(state);
-  if (!view && !state.draft) return;
-  const profile = view?.summary.profile || state.draft?.profile || state.providers?.active || '';
-  const seats = proposeSeats(view?.summary.members ?? [], state.settings?.savedMembers ?? [], state.providers?.providers ?? [], profile, t);
-  useUi.setState({ table: { seats, rounds: 2 } });
+  if (!activeView(state) && !state.draft) return;
+  // People are chosen in the composer now; the members panel would show the same list beside it.
+  useUi.setState({ table: { out: currentMembers(state).slice(SEAT_LIMIT - 1).map((member) => member.name), added: [], rounds: 2 }, ...(ui.drawerTab === 'members' ? { drawerOpen: false } : {}) });
   focusComposer();
 }
 
-/** Puts a question to everyone at the table; those not invited yet join the conversation first, quietly. */
+const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+/** Asks someone to take part in the discussion about to start, or not to. */
+export async function seat(person: Candidate, on: boolean): Promise<void> {
+  const { table } = useUi.getState();
+  if (!table) return;
+  const change = (patch: (now: NonNullable<typeof table>) => Partial<NonNullable<typeof table>>) =>
+    useUi.setState(({ table: now }) => (now ? { table: { ...now, ...patch(now) } } : {}));
+  if (on) {
+    change((now) => ({ out: now.out.filter((name) => !sameName(name, person.name)) }));
+    if (!person.invite) return;
+    // Quiet until named, so a discussion does not make every later answer longer.
+    const failure = await addMember({ ...person.invite, join: false });
+    if (failure) toast('error', failure);
+    else change((now) => ({ added: [...now.added, person.name] }));
+    return;
+  }
+  const member = table.added.some((name) => sameName(name, person.name)) ? currentMembers(get()).find((item) => sameName(item.name, person.name)) : undefined;
+  if (member) {
+    change((now) => ({ added: now.added.filter((name) => !sameName(name, person.name)) }));
+    await removeMember(member.id);
+  } else {
+    change((now) => ({ out: [...now.out, person.name] }));
+  }
+}
+
+/** Puts a question to everyone who takes part. */
 export async function startDiscussion(text: string, attachments: PromptAttachment[], seats: Seat[], rounds: number): Promise<boolean> {
   const id = await ensureSession();
   if (!id) return false;
+  const present = get().sessions[id]?.summary.members ?? [];
   const members: string[] = [];
-  for (const seat of seats) {
-    if (!seat.on) continue;
-    const known = isNew(seat) ? get().sessions[id]?.summary.members?.find((member) => member.name.toLowerCase() === seat.name.toLowerCase())?.id : seat.id;
-    if (known) {
-      members.push(known);
-      continue;
-    }
-    const added = await window.desk.addMember(id, { name: seat.name, profile: seat.profile, persona: seat.persona, permission: seat.permission, join: false });
-    if (!report(added)) return false;
-    joinMember(id, added.data.member);
-    members.push(added.data.member.id);
+  for (const { id: seatId, name, on } of seats) {
+    if (!on) continue;
+    // Those chosen before the conversation started have their ids only now.
+    const known = seatId === MAIN_SEAT ? MAIN_SEAT : present.find((member) => sameName(member.name, name))?.id;
+    if (!known) return false; // Creating the session said why this one could not join.
+    members.push(known);
   }
   return sendPrompt(text, attachments, { discuss: { rounds, members } });
 }
@@ -618,9 +645,26 @@ function patchMembers(id: string, change: (members: SessionMember[]) => SessionM
   if (view) patchSummary(id, { members: change(view.summary.members ?? []) });
 }
 
-/** Invites a member into the active session, starting the session from the
- * draft if needed. Returns what went wrong, or null. */
+function currentMembers(state: State): SessionMember[] {
+  return activeView(state)?.summary.members ?? (state.draft ? draftMembers(state.draft.members) : []);
+}
+
+function patchDraftMembers(change: (members: SavedMember[]) => SavedMember[]): void {
+  set(({ draft }) => (draft ? { draft: { ...draft, members: change(draft.members) } } : {}));
+}
+
+/** Invites a member into the conversation; one that has not started keeps it
+ * until it does. Returns what went wrong, or null. */
 export async function addMember(input: MemberInput): Promise<string | null> {
+  if (promoting) await promoting;
+  const { active, draft } = get();
+  if (!active && draft?.workspace) {
+    const member: SavedMember = { name: '', persona: '', profile: draft.profile, permission: 'read', join: true, ...input, auto: false };
+    if (draft.members.some((item) => sameName(item.name, member.name))) return t('members.nameTaken');
+    if (draft.members.length >= SEAT_LIMIT) return t('members.full');
+    patchDraftMembers((members) => [...members, member]);
+    return null;
+  }
   const id = await ensureSession();
   if (!id) return t('members.noSession');
   const result = await window.desk.addMember(id, input);
@@ -643,10 +687,14 @@ export async function forgetMember(name: string): Promise<void> {
   await updateSettings({ savedMembers: (get().settings?.savedMembers ?? []).filter((item) => item.name !== name) });
 }
 
-/** Changes a member of the active session. Returns what went wrong, or null. */
+/** Changes a member of the conversation. Returns what went wrong, or null. */
 export async function updateMember(memberId: string, input: MemberInput): Promise<string | null> {
   const view = activeView(get());
-  if (!view) return t('members.noSession');
+  if (!view) {
+    if (!get().draft) return t('members.noSession');
+    patchDraftMembers((members) => members.map((item) => (`new:${item.name}` === memberId ? { ...item, ...input } : item)));
+    return null;
+  }
   const before = view.summary.members ?? [];
   // The switch answers at once; a refusal puts it back.
   patchMembers(view.id, (members) => members.map((item) => (item.id === memberId ? { ...item, ...input } : item)));
@@ -661,7 +709,10 @@ export async function updateMember(memberId: string, input: MemberInput): Promis
 
 export async function removeMember(memberId: string): Promise<void> {
   const view = activeView(get());
-  if (!view) return;
+  if (!view) {
+    patchDraftMembers((members) => members.filter((item) => `new:${item.name}` !== memberId));
+    return;
+  }
   if (report(await window.desk.removeMember(view.id, memberId))) patchMembers(view.id, (members) => members.filter((item) => item.id !== memberId));
 }
 

@@ -717,20 +717,52 @@ test('lets several AIs discuss a question and goes on from the conclusion', asyn
   await page.getByTestId('composer-input').click();
   await page.keyboard.press('Control+N');
   await expect(page.getByTestId('draft')).toBeVisible();
-  // The table is laid with people on the other models; nobody is invited until the question goes out.
-  await page.getByTestId('discuss').click();
+  // The panel and the composer never show the same list side by side: choosing happens in the composer.
+  await page.getByTestId('open-members').click();
+  await page.getByTestId('members-discuss').click();
+  await expect(page.getByTestId('drawer')).toHaveCount(0);
+  // Nobody is put there for the user: the list to choose from opens instead.
   const seats = page.getByTestId('table').getByTestId('seat');
+  await expect(seats).toHaveCount(1);
+  const choice = (name: string) => page.locator(`[data-testid="seat-candidate"][data-member="${name}"]`);
+  await expect(choice('架构师')).toHaveAttribute('aria-checked', 'false');
+  await choice('架构师').click();
+  await choice('测试').click();
+  await choice('产品').click();
+  await expect(choice('产品')).toHaveAttribute('aria-checked', 'true');
+  await shot('28-choose');
+  // A change of mind leaves no trace.
+  await choice('测试').click();
+  await expect(choice('测试')).toHaveAttribute('aria-checked', 'false');
+  await page.keyboard.press('Escape');
+  await expect(choice('产品')).toHaveCount(0);
   await expect(seats).toHaveCount(3);
   await expect(seats.nth(1)).toHaveAttribute('data-seat', '架构师');
   await expect(seats.nth(1)).toContainText('fake-model');
+  // The panel has the same people, and someone made there takes part at once.
+  await page.getByTestId('open-members').click();
+  await expect(page.getByTestId('member-card')).toHaveCount(2);
+  await expect(page.getByTestId('members-discuss')).toHaveCount(0);
+  await page.getByTestId('drawer-close').click();
+  await page.getByTestId('seat-add').click();
+  await page.getByTestId('seat-custom').click();
+  await page.getByTestId('member-form').getByTestId('member-name').fill('小李');
+  await page.getByTestId('member-form').getByTestId('member-save').click();
+  await expect(page.getByTestId('drawer')).toHaveCount(0);
+  await expect(seats).toHaveCount(4);
+  await seats.nth(3).getByTestId('seat-remove').click();
+  await expect(seats).toHaveCount(3);
   await expect(page.getByTestId('composer-input')).toHaveAttribute('placeholder', /大家讨论/);
   // One speaker is no discussion.
-  await seats.nth(1).getByRole('button').first().click();
-  await seats.nth(2).getByRole('button').first().click();
+  await seats.nth(2).getByTestId('seat-remove').click();
+  await seats.nth(1).getByTestId('seat-remove').click();
   await page.getByTestId('composer-input').fill('缓存要不要加过期时间？');
   await expect(page.getByTestId('send')).toBeDisabled();
-  await seats.nth(1).getByRole('button').first().click();
-  await seats.nth(2).getByRole('button').first().click();
+  await page.getByTestId('seat-add').click();
+  await choice('架构师').click();
+  await choice('产品').click();
+  await page.getByTestId('composer-input').click();
+  await expect(seats).toHaveCount(3);
   await shot('29-table');
   await markTurn();
   await page.getByTestId('composer-input').press('Enter');

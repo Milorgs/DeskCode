@@ -5,7 +5,7 @@ import { NARROW, useWindowWidth } from '../../lib/media';
 import { SHORTCUTS } from '../../lib/shortcuts';
 import { changedFiles } from '../../state/changes';
 import type { SessionView } from '../../state/events';
-import { useT } from '../../state/hooks';
+import { useMembers, useT } from '../../state/hooks';
 import { closeSession, compact, exportConversation, renameSession, useStore } from '../../state/store';
 import { askConfirm, openRewind, toggleDrawer, toggleSidebar, useUi, type DrawerTab } from '../../state/ui';
 import { IconButton } from '../common/IconButton';
@@ -31,7 +31,7 @@ export function SessionHeader({ view }: { view: SessionView | null; }) {
   const narrow = useWindowWidth() < NARROW;
   const sidebar = useUi((state) => !narrow && state.sidebarOpen);
   const items = view?.items;
-  const members = view?.summary.members ?? [];
+  const members = useMembers();
   const edited = useMemo(() => (items ? changedFiles(items).length : 0), [items]);
 
   useEffect(() => {

@@ -131,7 +131,7 @@ export function StartSuggestions() {
               {member.name}
             </span>
           ))}
-          <span className="text-faint">{t('members.auto')}</span>
+          <span className="text-faint">{t('start.team')}</span>
         </div>
       )}
       <div className={`flex max-w-3xl flex-wrap justify-center gap-2 ${empty && !discussing ? '' : 'invisible'}`} data-testid="start-suggestions">

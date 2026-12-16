@@ -3,7 +3,6 @@
 // choices are remembered between runs.
 import { create } from 'zustand';
 import { NARROW } from '../lib/media';
-import type { Seat } from '../lib/seats';
 
 export type DrawerTab = 'members' | 'changes' | 'terminal' | 'inspector';
 export const DRAWER_TABS: readonly DrawerTab[] = ['members', 'changes', 'terminal', 'inspector'];
@@ -26,6 +25,14 @@ export interface TerminalStatus {
   error?: string;
 }
 
+/** A discussion about to start. Everyone in the conversation takes part but those in `out`, by name. */
+export interface Table {
+  out: string[];
+  /** Brought in while choosing; changing one's mind takes them out of the conversation again. */
+  added: string[];
+  rounds: number;
+}
+
 export interface UiState {
   drawerOpen: boolean;
   drawerTab: DrawerTab;
@@ -44,8 +51,8 @@ export interface UiState {
   addingMember: boolean;
   /** By workspace. */
   terminals: Record<string, TerminalStatus>;
-  /** The next message opens a discussion between these; null: it goes to DeskCode. */
-  table: { seats: Seat[]; rounds: number } | null;
+  /** The next message opens a discussion; null: it goes to DeskCode. */
+  table: Table | null;
   sidebarOpen: boolean;
   /** In a narrow window: the sidebar lies over the conversation right now. */
   sidebarOver: boolean;

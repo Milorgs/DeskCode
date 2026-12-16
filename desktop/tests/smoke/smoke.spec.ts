@@ -135,6 +135,7 @@ test('answers, edits after asking, and knows the files', async () => {
 
 test('lets several AIs discuss', async () => {
   await get('discuss').click();
+  for (const name of ['架构师', '产品']) await page.locator(`[data-testid="seat-candidate"][data-member="${name}"]`).click();
   await expect(get('table').getByTestId('seat')).toHaveCount(3);
   await get('composer-input').fill('下一步先做什么？');
   await get('composer-input').press('Enter');
