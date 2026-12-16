@@ -219,8 +219,10 @@ describe('the tray icon', () => {
     expect(tray.tooltip).toBe('DeskCode');
     expect(tray.menu?.template.map((item) => item.label ?? item.type)).toEqual(['打开 DeskCode', 'separator', '退出 DeskCode']);
     // Clicking the icon brings the window back; Quit quits.
+    // macOS opens the menu on a click instead.
     window().visible = false;
-    tray.listeners.get('click')?.();
+    if (process.platform === 'darwin') tray.menu?.template[0].click?.();
+    else tray.listeners.get('click')?.();
     expect(window().visible).toBe(true);
     tray.menu?.template[2].click?.();
     expect(fake.state.quit).toBe(1);
