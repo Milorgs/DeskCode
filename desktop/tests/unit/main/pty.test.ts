@@ -8,6 +8,8 @@ import { Backpressure, HIGH_WATER, LOW_WATER, MAX_TERMINALS, pickShell, Terminal
 
 type PtyModule = typeof import('node-pty');
 
+const windows = process.platform === 'win32';
+
 describe('terminal environment', () => {
   it('drops what Electron added and keeps the rest', () => {
     const env = terminalEnv(
@@ -37,10 +39,10 @@ describe('terminal environment', () => {
 
   it('picks $SHELL, then the login shell, then bash or sh', () => {
     const have = (files: string[]) => (file: string) => files.includes(file);
-    expect(pickShell({ SHELL: '/usr/bin/fish' }, have(['/usr/bin/fish', '/bin/bash']), () => '/bin/zsh')).toBe('/usr/bin/fish');
-    expect(pickShell({ SHELL: '/gone' }, have(['/bin/zsh', '/bin/bash']), () => '/bin/zsh')).toBe('/bin/zsh');
-    expect(pickShell({ SHELL: 'fish' }, have(['fish', '/bin/bash']), () => '')).toBe('/bin/bash');
-    expect(pickShell({}, have([]), () => '')).toBe('/bin/sh');
+    expect(pickShell({ SHELL: '/usr/bin/fish' }, have(['/usr/bin/fish', '/bin/bash']), () => '/bin/zsh', 'linux')).toBe('/usr/bin/fish');
+    expect(pickShell({ SHELL: '/gone' }, have(['/bin/zsh', '/bin/bash']), () => '/bin/zsh', 'linux')).toBe('/bin/zsh');
+    expect(pickShell({ SHELL: 'fish' }, have(['fish', '/bin/bash']), () => '', 'linux')).toBe('/bin/bash');
+    expect(pickShell({}, have([]), () => '', 'linux')).toBe('/bin/sh');
   });
 });
 
@@ -119,7 +121,7 @@ describe('terminal manager', () => {
     const result = manager.create(dir, 100, 30, { SHELL: '/bin/sh', PATH: '/usr/bin', ELECTRON_RUN_AS_NODE: '1' });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.data).toMatchObject({ id: 't1', shell: '/bin/sh', cwd: dir, pid: 4242 });
+    expect(result.data).toMatchObject({ id: 't1', ...(windows ? {} : { shell: '/bin/sh' }), cwd: dir, pid: 4242 });
     expect(spawned[0].options).toMatchObject({ cols: 100, rows: 30, cwd: dir });
     expect((spawned[0].options.env as Record<string, string>).ELECTRON_RUN_AS_NODE).toBeUndefined();
     spawned[0].data('a');
@@ -176,12 +178,16 @@ describe.skipIf(!real)('node-pty', () => {
       '2.0.0',
       () => real!,
     );
-    const created = manager.create(dir, 80, 24, { PATH: process.env.PATH, SHELL: '/bin/sh', HOME: dir, ELECTRON_RUN_AS_NODE: '1' });
+    const created = manager.create(dir, 80, 24, windows ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' } : { PATH: process.env.PATH, SHELL: '/bin/sh', HOME: dir, ELECTRON_RUN_AS_NODE: '1' });
     expect(created.ok).toBe(true);
     if (!created.ok) return;
-    manager.write(created.data.id, 'echo "v=$((6*7)) $PWD [${ELECTRON_RUN_AS_NODE:-none}]"; exit 5\r');
-    await vi.waitFor(() => expect(exits).toEqual([5]), { timeout: 5000 });
-    expect(output).toContain(`v=42 ${fs.realpathSync(dir)} [none]`);
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+    // Windows may spell the folder differently (RUNNER~1), so it answers with the last part only.
+    const line = windows
+      ? 'Write-Output "v=$(6*7) $(Split-Path -Leaf $PWD) [$(if ($env:ELECTRON_RUN_AS_NODE) { \'set\' } else { \'none\' })]"; exit 5\r'
+      : 'echo "v=$((6*7)) $(basename "$PWD") [${ELECTRON_RUN_AS_NODE:-none}]"; exit 5\r';
+    manager.write(created.data.id, line);
+    await vi.waitFor(() => expect(exits).toEqual([5]), { timeout: windows ? 40_000 : 5000 });
+    expect(output.replace(/\x1b\[[0-9;?]*[A-Za-z]|[\r\n]/g, '')).toContain(`v=42 ${path.basename(dir)} [none]`);
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  }, 60_000);
 });

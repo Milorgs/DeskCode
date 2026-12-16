@@ -13,7 +13,7 @@ afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
 function executable(dir: string): string {
   fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, 'desk');
+  const file = path.join(dir, process.platform === 'win32' ? 'desk.exe' : 'desk');
   fs.writeFileSync(file, '#!/bin/sh\n', { mode: 0o755 });
   return file;
 }
