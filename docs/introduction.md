@@ -11,7 +11,7 @@
 | 支持系统 | Windows、macOS、Linux，分桌面端和命令行两种用法 |
 | 项目源码 | [https://github.com/Milorgs/DeskCode](https://github.com/Milorgs/DeskCode) |
 | 安装包下载 | [https://github.com/Milorgs/DeskCode/releases/tag/v2.0.1](https://github.com/Milorgs/DeskCode/releases/tag/v2.0.1) |
-| 演示视频 | [观看或下载（约 3 分钟）](https://github.com/Milorgs/DeskCode/releases/download/v2.0.1/DeskCode-2.0.1-intro.mp4) |
+| 演示视频 | [观看或下载（约 5 分半，含 AI 协同过程复现）](https://github.com/Milorgs/DeskCode/releases/download/v2.0.1/DeskCode-2.0.1-demo.mp4) |
 
 ## 一、项目详情与使用方式
 
@@ -103,7 +103,7 @@ irm https://raw.githubusercontent.com/Milorgs/DeskCode/main/install-windows.ps1 
 
 ### AI 在开发中做什么
 
-本项目由作者提出需求、确定方向和取舍，并使用 AI 编程助手（OpenAI Codex、Claude Code）协助编写代码、测试和文档。从 2026 年 11 月 4 日的第一次提交到 2.0.1，公开的 Git 记录有 149 次提交，可以看到逐步迭代的过程。
+本项目由作者提出需求、确定方向和取舍，并使用 AI 编程助手（OpenAI Codex、Claude Code）协助编写代码、测试和文档。从 2026 年 11 月 4 日的第一次提交到 2.0.1，公开的 Git 记录有 149 次提交，可以看到逐步迭代的过程。三条核心功能的完整对话见作品包中的《核心功能迭代 · Prompt 链》，开发方法和可复现性论证见《技术文档》。
 
 ### 怎样测试一个 AI 应用
 
